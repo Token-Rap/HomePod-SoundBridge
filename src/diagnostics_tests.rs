@@ -195,3 +195,149 @@ fn marked_fragment_survives_forced_process_exit() -> Result<()> {
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn burst_and_submit_anomalies_persist_on_hits_with_cooldown_summary() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("homepod-diag-burst-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let start = Instant::now();
+    let run = Uuid::new_v4();
+    let trace = Trace {
+        sender: None,
+        run,
+        attempt: 1,
+        mode: Some(Mode::Auto),
+    };
+    let mut collector = Collector::new(root.clone(), FILE_LIMIT);
+    let t0_ms = 1_700_000_000_000_u64;
+
+    // 1. Resend burst with 100% cache hit (unavailable == 0) MUST still persist as an anomaly!
+    let burst_window = Window {
+        start_ms: t0_ms,
+        duration_ms: 5_000,
+        resend_requests: 10,
+        resend_requested_packets: 12,
+        resend_sent: 12,
+        resend_unavailable: 0,
+        ..Window::default()
+    };
+    assert!(burst_window.anomaly());
+    collector.record(
+        start,
+        trace.at(
+            t0_ms + 5_000,
+            Detail::Window {
+                window: Box::new(burst_window),
+            },
+        ),
+        0,
+    )?;
+    let (after_burst, _) = read_records(&root)?;
+    assert_eq!(after_burst.len(), 1);
+    assert!(after_burst[0].automatic_trigger);
+
+    // 2. Submit latency anomaly (>40 ms) during cooldown is compacted into cooldown_summary.
+    let submit_window = Window {
+        start_ms: t0_ms + 50_000,
+        duration_ms: 5_000,
+        submit_max_us: 55_000,
+        ..Window::default()
+    };
+    assert!(submit_window.anomaly());
+    collector.record(
+        start + Duration::from_secs(50),
+        trace.at(
+            t0_ms + 55_000,
+            Detail::Window {
+                window: Box::new(submit_window),
+            },
+        ),
+        0,
+    )?;
+
+    // Flush persists compact cooldown anomaly summary + session summary!
+    collector.flush(run, 0)?;
+    let (records, _) = read_records(&root)?;
+    assert!(records.iter().any(|r| matches!(
+        &r.detail,
+        Detail::Summary { summary } if summary.reason == "cooldown_anomalies" && summary.suppressed_anomalies == 1
+    )));
+    assert!(records.iter().any(|r| matches!(
+        &r.detail,
+        Detail::Summary { summary } if summary.reason == "session_summary" && summary.windows == 2
+    )));
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn report_surfaces_run_version_coverage_stale_mark_across_runs_and_flush_status() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("homepod-diag-runs-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let old_run = Uuid::new_v4();
+    let new_run = Uuid::new_v4();
+    let mark_ms = 1_700_000_100_000_u64;
+
+    let old_mark = Record {
+        version: 1,
+        product_version: Some("0.2.3".into()),
+        at_ms: mark_ms,
+        run: old_run,
+        attempt: 1,
+        mode: Some(Mode::Auto),
+        lost_records: 0,
+        automatic_trigger: false,
+        detail: Detail::Mark,
+    };
+    let newer_event = Record {
+        version: 1,
+        product_version: Some("0.2.4".into()),
+        at_ms: mark_ms + 120_000,
+        run: new_run,
+        attempt: 1,
+        mode: Some(Mode::Auto),
+        lost_records: 0,
+        automatic_trigger: false,
+        detail: Detail::Event {
+            phase: Phase::Started,
+            retry_ms: None,
+        },
+    };
+    append(
+        &root,
+        FILE_LIMIT,
+        [&old_mark, &newer_event].into_iter(),
+        true,
+    )?;
+
+    let report = summarize(&root, Selection::LatestMark)?;
+    assert!(
+        report.contains("注意：最近标记来自较早运行"),
+        "report must warn when LatestMark belongs to an older run:\n{report}"
+    );
+    assert!(report.contains("v0.2.3"));
+    assert!(report.contains("v0.2.4"));
+    assert!(report.contains("涉及运行/版本"));
+
+    // Verify Trace::flush succeeds on live worker and persists session summary on immediate exit.
+    let trace = Trace::start(root.clone(), new_run)?;
+    let attempt = trace.attempt(Mode::Auto);
+    attempt.window(Window {
+        start_ms: utc_ms().saturating_sub(5_000),
+        duration_ms: 5_000,
+        sent_packets: 625,
+        ..Window::default()
+    });
+    trace.flush()?;
+    let (records, _) = read_records(&root)?;
+    assert!(records.iter().any(|r| matches!(
+        &r.detail,
+        Detail::Summary { summary } if summary.reason == "session_summary"
+    )));
+
+    drop(attempt);
+    drop(trace);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

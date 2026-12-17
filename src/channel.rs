@@ -270,47 +270,38 @@ impl Channel {
         headers: &[(&str, &str)],
         body: &[u8],
     ) -> Result<Message> {
-        self.exchange("RTSP/1.0", method, path, headers, body)
+        self.exchange_with_timeout("RTSP/1.0", method, path, headers, body, TIMEOUT)
     }
 
-    pub fn pair(&mut self, path: &str, hkp: &str, body: &[u8]) -> Result<Message> {
-        self.exchange(
-            "HTTP/1.1",
-            "POST",
-            Some(path),
-            &[
-                ("X-Apple-HKP", hkp),
-                ("Content-Type", "application/octet-stream"),
-            ],
-            body,
-        )
-    }
-
-    fn exchange(
+    pub fn request_with_timeout(
         &mut self,
-        protocol: &str,
         method: &str,
         path: Option<&str>,
         headers: &[(&str, &str)],
         body: &[u8],
+        timeout: Duration,
     ) -> Result<Message> {
+        self.exchange_with_timeout("RTSP/1.0", method, path, headers, body, timeout)
+    }
+
+    pub fn send_rtsp_request(
+        &mut self,
+        method: &str,
+        path: Option<&str>,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<String> {
         let uri = format!("rtsp://{}/{}", self.local_ip()?, self.session_id);
         let target = path.unwrap_or(&uri);
-        let rtsp = protocol == "RTSP/1.0";
         let seq = self.sequence.to_string();
+        self.sequence = self.sequence.wrapping_add(1);
         let mut request = format!(
-            "{method} {target} {protocol}\r\nUser-Agent: AirPlay/690.7.1\r\nConnection: keep-alive\r\nContent-Length: {}\r\n",
-            body.len()
+            "{method} {target} RTSP/1.0\r\nUser-Agent: AirPlay/690.7.1\r\nConnection: keep-alive\r\nContent-Length: {}\r\nCSeq: {seq}\r\nDACP-ID: {}\r\nClient-Instance: {}\r\nActive-Remote: {}\r\n",
+            body.len(),
+            self.instance,
+            self.instance,
+            self.session_id
         );
-        if rtsp {
-            self.sequence = self.sequence.wrapping_add(1);
-            request.push_str(&format!(
-                "CSeq: {seq}\r\nDACP-ID: {}\r\nClient-Instance: {}\r\nActive-Remote: {}\r\n",
-                self.instance, self.instance, self.session_id
-            ));
-        } else {
-            request.push_str(&format!("Host: {}\r\n", self.stream.peer_addr()?));
-        }
         for (key, value) in headers {
             ensure!(
                 !value.contains(['\r', '\n']),
@@ -323,8 +314,76 @@ impl Channel {
         request.extend_from_slice(body);
         self.send(&request)
             .with_context(|| format!("send {method} {target}"))?;
+        Ok(seq)
+    }
+
+    pub fn receive_rtsp_reply(
+        &mut self,
+        expected_cseq: &str,
+        timeout: Duration,
+    ) -> Result<Option<Message>> {
+        let Some(response) = self.receive(timeout)? else {
+            return Ok(None);
+        };
+        ensure!(
+            response
+                .header("cseq")
+                .is_none_or(|value| value == expected_cseq),
+            "unexpected AirPlay CSeq"
+        );
+        Ok(Some(response))
+    }
+
+    pub fn pair(&mut self, path: &str, hkp: &str, body: &[u8]) -> Result<Message> {
+        self.exchange_with_timeout(
+            "HTTP/1.1",
+            "POST",
+            Some(path),
+            &[
+                ("X-Apple-HKP", hkp),
+                ("Content-Type", "application/octet-stream"),
+            ],
+            body,
+            TIMEOUT,
+        )
+    }
+
+    fn exchange_with_timeout(
+        &mut self,
+        protocol: &str,
+        method: &str,
+        path: Option<&str>,
+        headers: &[(&str, &str)],
+        body: &[u8],
+        timeout: Duration,
+    ) -> Result<Message> {
+        let uri = format!("rtsp://{}/{}", self.local_ip()?, self.session_id);
+        let target = path.unwrap_or(&uri);
+        let rtsp = protocol == "RTSP/1.0";
+        let seq = if rtsp {
+            self.send_rtsp_request(method, path, headers, body)?
+        } else {
+            let mut request = format!(
+                "{method} {target} {protocol}\r\nUser-Agent: AirPlay/690.7.1\r\nConnection: keep-alive\r\nContent-Length: {}\r\nHost: {}\r\n",
+                body.len(),
+                self.stream.peer_addr()?
+            );
+            for (key, value) in headers {
+                ensure!(
+                    !value.contains(['\r', '\n']),
+                    "invalid outgoing AirPlay header"
+                );
+                request.push_str(&format!("{key}: {value}\r\n"));
+            }
+            request.push_str("\r\n");
+            let mut request = request.into_bytes();
+            request.extend_from_slice(body);
+            self.send(&request)
+                .with_context(|| format!("send {method} {target}"))?;
+            String::new()
+        };
         let response = self
-            .receive(TIMEOUT)
+            .receive(timeout)
             .with_context(|| format!("receive {method} {target}"))?
             .ok_or_else(|| {
                 io::Error::new(
@@ -464,6 +523,40 @@ mod tests {
         assert_eq!(Message::parse(&mut input)?.unwrap().status()?, 204);
         let mut oversized = b"RTSP/1.0 200 OK\r\nContent-Length: 9999999\r\n\r\n".to_vec();
         assert!(Message::parse(&mut oversized).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn delayed_rtsp_cseq_reply_recovers_without_desync() -> Result<()> {
+        use std::net::{Ipv4Addr, TcpListener};
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let addr = listener.local_addr()?;
+        let server = std::thread::spawn(move || -> Result<()> {
+            let (stream, _) = listener.accept()?;
+            let mut peer = Channel::from_stream(stream)?;
+            let req = peer.mock_request("POST", Some("/feedback"))?;
+            // Delay longer than the first receive slice to simulate transient Wi-Fi pause.
+            std::thread::sleep(Duration::from_millis(180));
+            peer.mock_reply(&req, &[])?;
+            Ok(())
+        });
+
+        let mut client = Channel::connect(addr)?;
+        let cseq = client.send_rtsp_request("POST", Some("/feedback"), &[], &[])?;
+        // First short slice returns None without breaking CSeq or sending a duplicate request.
+        assert!(
+            client
+                .receive_rtsp_reply(&cseq, Duration::from_millis(50))?
+                .is_none()
+        );
+        // Second slice receives the delayed matching CSeq reply cleanly.
+        let reply = client
+            .receive_rtsp_reply(&cseq, Duration::from_secs(2))?
+            .context("delayed feedback reply did not arrive")?;
+        assert_eq!(reply.status()?, 200);
+        assert_eq!(reply.header("cseq"), Some(cseq.as_str()));
+        server.join().unwrap()?;
         Ok(())
     }
 }

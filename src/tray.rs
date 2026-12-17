@@ -49,12 +49,108 @@ mod tests;
 
 type Scan = Arc<dyn Fn() -> Result<Vec<Device>> + Send + Sync>;
 type UpdateChecker = Arc<dyn Fn(&SemVer) -> Result<CheckOutcome> + Send + Sync>;
-type UpdateDownloader = Arc<dyn Fn(&Path, &ReleaseInfo) -> Result<VerifiedDownload> + Send + Sync>;
+type UpdateDownloader =
+    Arc<dyn Fn(&Path, &ReleaseInfo, &AtomicBool) -> Result<VerifiedDownload> + Send + Sync>;
 type UpdateNotifier = Arc<dyn Fn(HWND, u32, &str, &str) + Send + Sync>;
 type UrlOpener = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 type FolderOpener = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
 
 static TRAY_ICON_SEQ: AtomicU32 = AtomicU32::new(1);
+const CONTROL_STOP_TIMEOUT: Duration = Duration::from_millis(1_500);
+const JOB_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+const UPDATE_STOP_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+pub struct TeardownIncomplete(pub String);
+
+impl std::fmt::Display for TeardownIncomplete {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "tray teardown did not finish within budget: {}", self.0)
+    }
+}
+
+impl std::error::Error for TeardownIncomplete {}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetTransition {
+    AlreadyActive,
+    Switch,
+}
+
+fn reduce_select_target(
+    config: &mut Config,
+    auto_pending: &mut bool,
+    pending: &mut Option<Device>,
+    job_active: bool,
+    device: &Device,
+    force_reconnect: bool,
+    mut persist: impl FnMut(&Config) -> Result<()>,
+) -> Result<TargetTransition> {
+    let already_active =
+        config.target.as_deref() == Some(device.id.as_str()) && (pending.is_some() || job_active);
+    if !force_reconnect && already_active {
+        *auto_pending = false;
+        return Ok(TargetTransition::AlreadyActive);
+    }
+    if config.target.as_deref() != Some(device.id.as_str()) {
+        let mut updated = config.clone();
+        updated.target = Some(device.id.clone());
+        // Persist BEFORE stopping active job or mutating live state.
+        persist(&updated)?;
+        *config = updated;
+    }
+    *auto_pending = false;
+    *pending = Some(device.clone());
+    Ok(TargetTransition::Switch)
+}
+
+fn reduce_toggle_auto_connect(
+    config: &mut Config,
+    auto_pending: &mut bool,
+    enabled: bool,
+    mut persist: impl FnMut(&Config) -> Result<()>,
+) -> Result<bool> {
+    if config.auto_connect == enabled {
+        *auto_pending &= enabled;
+        return Ok(false);
+    }
+    let mut updated = config.clone();
+    updated.auto_connect = enabled;
+    persist(&updated)?;
+    *config = updated;
+    *auto_pending &= enabled;
+    Ok(true)
+}
+
+fn reduce_toggle_reconnect(
+    config: &mut Config,
+    enabled: bool,
+    mut persist: impl FnMut(&Config) -> Result<()>,
+) -> Result<bool> {
+    if config.reconnect == enabled {
+        return Ok(false);
+    }
+    let mut updated = config.clone();
+    updated.reconnect = enabled;
+    persist(&updated)?;
+    *config = updated;
+    Ok(true)
+}
+
+fn reduce_toggle_update_check(
+    config: &mut Config,
+    enabled: bool,
+    mut persist: impl FnMut(&Config) -> Result<()>,
+) -> Result<bool> {
+    if config.update_check == enabled {
+        return Ok(false);
+    }
+    let mut updated = config.clone();
+    updated.update_check = enabled;
+    persist(&updated)?;
+    *config = updated;
+    Ok(true)
+}
 
 #[derive(Clone)]
 struct UpdateHooks {
@@ -69,7 +165,7 @@ impl UpdateHooks {
     fn live() -> Self {
         Self {
             check: Arc::new(update::fetch_latest_release),
-            download: Arc::new(update::download_verified_release),
+            download: Arc::new(update::download_verified_release_cancellable),
             notify: Arc::new(|hwnd, icon_id, title, body| {
                 let _ = show_tray_balloon(hwnd, icon_id, title, body);
             }),
@@ -230,11 +326,20 @@ impl Job {
         self.worker.thread().unpark();
     }
 
-    fn stop(self) -> Result<()> {
+    fn stop_bounded(self, timeout: Duration) -> Result<bool> {
         self.request_stop();
-        self.worker
-            .join()
-            .map_err(|_| anyhow::anyhow!("stream worker panicked during tray cleanup"))
+        let deadline = Instant::now() + timeout;
+        while !self.worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        if self.worker.is_finished() {
+            self.worker
+                .join()
+                .map_err(|_| anyhow::anyhow!("stream worker panicked during tray cleanup"))?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -246,6 +351,7 @@ impl Job {
         first_device: Option<Device>,
         next_buffer: Arc<Mutex<(BufferMode, u32)>>,
         scan: Scan,
+        global_stop: Arc<AtomicBool>,
         locale: UiLocale,
     ) -> Result<Self> {
         let target = config.target.clone().context("no HomePod selected")?;
@@ -257,6 +363,8 @@ impl Job {
         let worker = thread::Builder::new()
             .name("homepod-stream".into())
             .spawn(move || {
+                let is_stopping =
+                    || stop_signal.load(Ordering::Relaxed) || global_stop.load(Ordering::Relaxed);
                 let status = |connection: Connection| {
                     log.write(format!(
                         "{} · {} {}",
@@ -279,7 +387,7 @@ impl Job {
                 let mut config = config;
                 let mut receiver = first_device;
                 let mut retry = Duration::from_secs(2);
-                while !stop_signal.load(Ordering::Relaxed) {
+                while !is_stopping() {
                     (config.buffer_mode, config.buffer_ms) = *next_buffer
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
@@ -298,7 +406,7 @@ impl Job {
                                 Ok(device)
                             }),
                     };
-                    if stop_signal.load(Ordering::Relaxed) {
+                    if is_stopping() {
                         break;
                     }
                     let connected_at = std::cell::Cell::new(None);
@@ -338,7 +446,7 @@ impl Job {
                                 },
                             )
                         });
-                    if stop_signal.load(Ordering::Relaxed) {
+                    if is_stopping() {
                         if let Err(error) = attempt {
                             log.write(format!("stream ended while stopping: {error:#}"));
                         }
@@ -387,12 +495,12 @@ impl Job {
                     trace.event(Phase::RetryScheduled, Some(retry));
                     let until = Instant::now() + retry;
                     while Instant::now() < until
-                        && !stop_signal.load(Ordering::Relaxed)
+                        && !is_stopping()
                         && retry_enabled.load(Ordering::Relaxed)
                     {
                         thread::park_timeout(Duration::from_millis(100));
                     }
-                    if !retry_enabled.load(Ordering::Relaxed) {
+                    if !retry_enabled.load(Ordering::Relaxed) || is_stopping() {
                         break;
                     }
                     retry = (retry * 2).min(Duration::from_secs(30));
@@ -583,9 +691,19 @@ fn run_with_scan(
             quit: menu_ids[3],
         })?;
     }
-    let control = Server::start(&state.root)?;
+    let mut control = Server::start(&state.root)?;
     let (updates, events) = mpsc::channel();
     let next_buffer = Arc::new(Mutex::new((config.buffer_mode, config.buffer_ms)));
+    let global_stop = Arc::new(AtomicBool::new(false));
+    let update_download_cancel = Arc::new(AtomicBool::new(false));
+    {
+        let session_stop = global_stop.clone();
+        let download_stop = update_download_cancel.clone();
+        window.set_on_session_end(move || {
+            session_stop.store(true, Ordering::Release);
+            download_stop.store(true, Ordering::Release);
+        });
+    }
     let mut auto_pending = config.auto_connect;
     let mut scanning = true;
     let mut job: Option<Job> = None;
@@ -617,8 +735,12 @@ fn run_with_scan(
         config.last_notified_version.clone(),
         Instant::now(),
     );
-    let mut update_check_rx: Option<mpsc::Receiver<Result<CheckOutcome>>> = None;
-    let mut update_download_rx: Option<mpsc::Receiver<Result<VerifiedDownload>>> = None;
+    let mut update_check_task: Option<(mpsc::Receiver<Result<CheckOutcome>>, JoinHandle<()>)> =
+        None;
+    let mut update_download_task: Option<(
+        mpsc::Receiver<Result<VerifiedDownload>>,
+        JoinHandle<()>,
+    )> = None;
     refresh(scan.clone(), updates.clone())?;
     if show_window {
         window.show();
@@ -663,39 +785,92 @@ fn run_with_scan(
                                     .iter()
                                     .find(|(_, device)| device.id == selected_id)
                             {
-                                if let Some(job) = &job {
-                                    job.request_stop();
-                                    connection = Connection::Disconnecting;
+                                let device = device.clone();
+                                let job_active = job
+                                    .as_ref()
+                                    .is_some_and(|j| !j.stop.load(Ordering::Relaxed));
+                                match reduce_select_target(
+                                    &mut config,
+                                    &mut auto_pending,
+                                    &mut pending,
+                                    job_active,
+                                    &device,
+                                    false,
+                                    |updated| state.save_config(updated),
+                                ) {
+                                    Ok(TargetTransition::Switch) => {
+                                        disconnect_requested = false;
+                                        target_name = Some(device.name.clone());
+                                        rooms.mark(&device.id);
+                                        if let Some(active) = &job {
+                                            active.request_stop();
+                                            connection = Connection::Disconnecting;
+                                        }
+                                        dirty = true;
+                                    }
+                                    Ok(TargetTransition::AlreadyActive) => {}
+                                    Err(error) => {
+                                        state.log.write(format!(
+                                            "save selected target failed: {error:#}"
+                                        ));
+                                        diag_note = format!(
+                                            "{} · {error}",
+                                            locale.pick("保存配置失败", "Failed to save config")
+                                        );
+                                        dirty = true;
+                                    }
                                 }
-                                auto_pending = false;
-                                disconnect_requested = false;
-                                config.target = Some(device.id.clone());
-                                state.save_config(&config)?;
-                                target_name = Some(device.name.clone());
-                                rooms.mark(&device.id);
-                                pending = Some(device.clone());
-                                dirty = true;
                             }
                         }
                         Action::ToggleAutoConnect(enabled) => {
-                            if config.auto_connect != enabled {
-                                config.auto_connect = enabled;
-                                state.save_config(&config)?;
-                                auto.set_checked(enabled);
-                                auto_pending &= enabled;
-                                dirty = true;
+                            match reduce_toggle_auto_connect(
+                                &mut config,
+                                &mut auto_pending,
+                                enabled,
+                                |updated| state.save_config(updated),
+                            ) {
+                                Ok(true) => {
+                                    auto.set_checked(config.auto_connect);
+                                    dirty = true;
+                                }
+                                Ok(false) => {}
+                                Err(error) => {
+                                    state
+                                        .log
+                                        .write(format!("save auto_connect failed: {error:#}"));
+                                    auto.set_checked(config.auto_connect);
+                                    window.sync_options(&config);
+                                    diag_note = format!(
+                                        "{} · {error}",
+                                        locale.pick("保存配置失败", "Failed to save config")
+                                    );
+                                    dirty = true;
+                                }
                             }
                         }
                         Action::ToggleReconnect(enabled) => {
-                            if config.reconnect != enabled {
-                                config.reconnect = enabled;
-                                state.save_config(&config)?;
-                                retry.set_checked(enabled);
-                                if let Some(job) = &job {
-                                    job.reconnect.store(config.reconnect, Ordering::Relaxed);
-                                    job.worker.thread().unpark();
+                            match reduce_toggle_reconnect(&mut config, enabled, |updated| {
+                                state.save_config(updated)
+                            }) {
+                                Ok(true) => {
+                                    retry.set_checked(config.reconnect);
+                                    if let Some(job) = &job {
+                                        job.reconnect.store(config.reconnect, Ordering::Relaxed);
+                                        job.worker.thread().unpark();
+                                    }
+                                    dirty = true;
                                 }
-                                dirty = true;
+                                Ok(false) => {}
+                                Err(error) => {
+                                    state.log.write(format!("save reconnect failed: {error:#}"));
+                                    retry.set_checked(config.reconnect);
+                                    window.sync_options(&config);
+                                    diag_note = format!(
+                                        "{} · {error}",
+                                        locale.pick("保存配置失败", "Failed to save config")
+                                    );
+                                    dirty = true;
+                                }
                             }
                         }
                         Action::MarkDropout => {
@@ -791,21 +966,33 @@ fn run_with_scan(
                             }
                         }
                         Action::UpdatePrimary => {
-                            if let Some(zip_path) = update_tracker.downloaded_path() {
-                                if let Err(error) = (update_hooks.open_folder)(zip_path) {
-                                    state
-                                        .log
-                                        .write(format!("open downloaded update folder: {error:#}"));
+                            if update_tracker.downloaded_path().is_some() {
+                                match update_tracker.verify_before_reveal() {
+                                    Ok(zip_path) => {
+                                        if let Err(error) = (update_hooks.open_folder)(&zip_path) {
+                                            state.log.write(format!(
+                                                "open downloaded update folder: {error:#}"
+                                            ));
+                                        }
+                                    }
+                                    Err(error) => {
+                                        state.log.write(format!(
+                                            "verified update recheck failed before reveal: {error:#}"
+                                        ));
+                                        dirty = true;
+                                    }
                                 }
-                            } else if update_download_rx.is_none()
+                            } else if update_download_task.is_none()
                                 && let Some(release) = update_tracker.begin_download()
                             {
+                                update_download_cancel.store(false, Ordering::Relaxed);
                                 match start_update_download(
                                     update_hooks.download.clone(),
                                     state.root.clone(),
                                     release,
+                                    update_download_cancel.clone(),
                                 ) {
-                                    Ok(rx) => update_download_rx = Some(rx),
+                                    Ok(task) => update_download_task = Some(task),
                                     Err(error) => {
                                         update_tracker.apply_download_result(Err(error));
                                     }
@@ -888,6 +1075,7 @@ fn run_with_scan(
                             device,
                             next_buffer.clone(),
                             scan.clone(),
+                            global_stop.clone(),
                             locale,
                         )?);
                         connection = Connection::Connecting(config.buffer_mode, config.buffer_ms);
@@ -952,44 +1140,93 @@ fn run_with_scan(
                 } else if event.id == *disconnect.id() {
                     disconnect_requested = true;
                 } else if event.id == *auto.id() {
-                    config.auto_connect = auto.is_checked();
-                    state.save_config(&config)?;
-                    window.sync_options(&config);
-                    dirty = true;
-                } else if event.id == *retry.id() {
-                    config.reconnect = retry.is_checked();
-                    state.save_config(&config)?;
-                    window.sync_options(&config);
-                    if let Some(job) = &job {
-                        job.reconnect.store(config.reconnect, Ordering::Relaxed);
-                        job.worker.thread().unpark();
+                    let enabled = auto.is_checked();
+                    match reduce_toggle_auto_connect(
+                        &mut config,
+                        &mut auto_pending,
+                        enabled,
+                        |updated| state.save_config(updated),
+                    ) {
+                        Ok(_) => {
+                            auto.set_checked(config.auto_connect);
+                            window.sync_options(&config);
+                            dirty = true;
+                        }
+                        Err(error) => {
+                            state
+                                .log
+                                .write(format!("save auto_connect from menu failed: {error:#}"));
+                            auto.set_checked(config.auto_connect);
+                            window.sync_options(&config);
+                            diag_note = format!(
+                                "{} · {error}",
+                                locale.pick("保存配置失败", "Failed to save config")
+                            );
+                            dirty = true;
+                        }
                     }
-                    dirty = true;
+                } else if event.id == *retry.id() {
+                    let enabled = retry.is_checked();
+                    match reduce_toggle_reconnect(&mut config, enabled, |updated| {
+                        state.save_config(updated)
+                    }) {
+                        Ok(_) => {
+                            retry.set_checked(config.reconnect);
+                            window.sync_options(&config);
+                            if let Some(job) = &job {
+                                job.reconnect.store(config.reconnect, Ordering::Relaxed);
+                                job.worker.thread().unpark();
+                            }
+                            dirty = true;
+                        }
+                        Err(error) => {
+                            state
+                                .log
+                                .write(format!("save reconnect from menu failed: {error:#}"));
+                            retry.set_checked(config.reconnect);
+                            window.sync_options(&config);
+                            diag_note = format!(
+                                "{} · {error}",
+                                locale.pick("保存配置失败", "Failed to save config")
+                            );
+                            dirty = true;
+                        }
+                    }
                 } else if event.id == *auto_update.id() {
-                    config.update_check = auto_update.is_checked();
-                    state.save_config(&config)?;
-                    update_tracker.set_enabled(config.update_check, Instant::now());
-                    dirty = true;
+                    let enabled = auto_update.is_checked();
+                    match reduce_toggle_update_check(&mut config, enabled, |updated| {
+                        state.save_config(updated)
+                    }) {
+                        Ok(_) => {
+                            auto_update.set_checked(config.update_check);
+                            update_tracker.set_enabled(config.update_check, Instant::now());
+                            dirty = true;
+                        }
+                        Err(error) => {
+                            state
+                                .log
+                                .write(format!("save update_check from menu failed: {error:#}"));
+                            auto_update.set_checked(config.update_check);
+                            diag_note = format!(
+                                "{} · {error}",
+                                locale.pick("保存配置失败", "Failed to save config")
+                            );
+                            dirty = true;
+                        }
+                    }
                 } else if event.id == *check_update.id() {
                     if update_tracker.available_release().is_some() {
+                        let _ = update_tracker.reverify_downloaded_state();
                         window.show();
-                    } else if update_check_rx.is_none()
-                        && update_download_rx.is_none()
-                        && update_tracker.begin_check(true, Instant::now())
-                    {
-                        match start_update_check(
-                            update_hooks.check.clone(),
-                            update_tracker.current().clone(),
-                        ) {
-                            Ok(rx) => update_check_rx = Some(rx),
-                            Err(error) => {
-                                update_tracker.apply_check_result(
-                                    Err(error),
-                                    diagnostics::utc_ms(),
-                                    Instant::now(),
-                                );
-                            }
-                        }
+                        dirty = true;
+                    } else if trigger_update_check(
+                        true,
+                        &mut update_tracker,
+                        &mut update_check_task,
+                        &update_download_task,
+                        &update_hooks,
+                        &state.log,
+                    ) {
                         dirty = true;
                     }
                 } else if event.id == *mark.id() && mark_result.is_none() {
@@ -1034,18 +1271,41 @@ fn run_with_scan(
                 } else if let Some((_, device)) =
                     rooms.items.iter().find(|(item, _)| event.id == *item.id())
                 {
-                    if let Some(job) = &job {
-                        job.request_stop();
-                        connection = Connection::Disconnecting;
+                    let device = device.clone();
+                    let job_active = job
+                        .as_ref()
+                        .is_some_and(|j| !j.stop.load(Ordering::Relaxed));
+                    match reduce_select_target(
+                        &mut config,
+                        &mut auto_pending,
+                        &mut pending,
+                        job_active,
+                        &device,
+                        false,
+                        |updated| state.save_config(updated),
+                    ) {
+                        Ok(TargetTransition::Switch) => {
+                            disconnect_requested = false;
+                            target_name = Some(device.name.clone());
+                            rooms.mark(&device.id);
+                            if let Some(active) = &job {
+                                active.request_stop();
+                                connection = Connection::Disconnecting;
+                            }
+                            dirty = true;
+                        }
+                        Ok(TargetTransition::AlreadyActive) => {}
+                        Err(error) => {
+                            state
+                                .log
+                                .write(format!("save target from menu failed: {error:#}"));
+                            diag_note = format!(
+                                "{} · {error}",
+                                locale.pick("保存配置失败", "Failed to save config")
+                            );
+                            dirty = true;
+                        }
                     }
-                    auto_pending = false;
-                    disconnect_requested = false;
-                    config.target = Some(device.id.clone());
-                    state.save_config(&config)?;
-                    target_name = Some(device.name.clone());
-                    rooms.mark(&device.id);
-                    pending = Some(device.clone());
-                    dirty = true;
                 }
             }
             if let Some(result) = diagnostic_result(&mut mark_result, locale) {
@@ -1108,30 +1368,21 @@ fn run_with_scan(
                 }
                 dirty = true;
             }
-            if update_check_rx.is_none()
-                && update_download_rx.is_none()
+            if update_check_task.is_none()
+                && update_download_task.is_none()
                 && update_tracker.should_auto_check(Instant::now())
-                && update_tracker.begin_check(false, Instant::now())
+                && trigger_update_check(
+                    false,
+                    &mut update_tracker,
+                    &mut update_check_task,
+                    &update_download_task,
+                    &update_hooks,
+                    &state.log,
+                )
             {
-                match start_update_check(
-                    update_hooks.check.clone(),
-                    update_tracker.current().clone(),
-                ) {
-                    Ok(rx) => update_check_rx = Some(rx),
-                    Err(error) => {
-                        state
-                            .log
-                            .write(format!("start background update check: {error:#}"));
-                        update_tracker.apply_check_result(
-                            Err(error),
-                            diagnostics::utc_ms(),
-                            Instant::now(),
-                        );
-                    }
-                }
                 dirty = true;
             }
-            if let Some(result) = poll_worker(&mut update_check_rx, "update check worker exited") {
+            if let Some(result) = poll_task(&mut update_check_task, "update check worker exited") {
                 match &result {
                     Ok(CheckOutcome::UpdateAvailable(release)) => {
                         state.log.write(format!(
@@ -1181,7 +1432,7 @@ fn run_with_scan(
                 dirty = true;
             }
             if let Some(result) =
-                poll_worker(&mut update_download_rx, "update download worker exited")
+                poll_task(&mut update_download_task, "update download worker exited")
             {
                 let verified_path = match &result {
                     Ok(download) => {
@@ -1232,6 +1483,7 @@ fn run_with_scan(
                     Some(device),
                     next_buffer.clone(),
                     scan.clone(),
+                    global_stop.clone(),
                     locale,
                 )?);
                 connection = Connection::Connecting(config.buffer_mode, config.buffer_ms);
@@ -1243,20 +1495,23 @@ fn run_with_scan(
                 let reply = call.reply;
                 let result = (|| -> Result<Option<Value>> {
                     let response = match &call.request {
-                        Request::Status => json!({
-                            "product_version": env!("CARGO_PKG_VERSION"),
-                            "pid": std::process::id(),
-                            "target": { "id": config.target, "name": target_name },
-                            "connection": connection.snapshot(),
-                            "buffer": { "mode": config.buffer_mode, "manual_ms": config.buffer_ms },
-                            "auto_connect": config.auto_connect,
-                            "reconnect": config.reconnect,
-                            "update_check": config.update_check,
-                            "window_visible": window.visible(),
-                            "discovery": { "scanning": scanning, "last_result": discovery_result },
-                            "diagnostics_enabled": state.trace.enabled(),
-                            "update": update_tracker.snapshot(),
-                        }),
+                        Request::Status => {
+                            let _ = update_tracker.reverify_downloaded_state();
+                            json!({
+                                "product_version": env!("CARGO_PKG_VERSION"),
+                                "pid": std::process::id(),
+                                "target": { "id": config.target, "name": target_name },
+                                "connection": connection.snapshot(),
+                                "buffer": { "mode": config.buffer_mode, "manual_ms": config.buffer_ms },
+                                "auto_connect": config.auto_connect,
+                                "reconnect": config.reconnect,
+                                "update_check": config.update_check,
+                                "window_visible": window.visible(),
+                                "discovery": { "scanning": scanning, "last_result": discovery_result },
+                                "diagnostics_enabled": state.trace.enabled(),
+                                "update": update_tracker.snapshot(),
+                            })
+                        }
                         Request::Devices => json!({
                             "scanning": scanning,
                             "last_result": discovery_result,
@@ -1286,19 +1541,19 @@ fn run_with_scan(
                                 rooms.items.iter().map(|(_, device)| device.clone()),
                                 target,
                             ).map_err(|_| anyhow::anyhow!("receiver is unavailable or ambiguous; use a discovered receiver ID"))?;
-                            let already_active = config.target.as_ref() == Some(&device.id)
-                                && (pending.is_some()
-                                    || job
-                                        .as_ref()
-                                        .is_some_and(|job| !job.stop.load(Ordering::Relaxed)));
-                            if matches!(call.request, Request::ReconnectNow) || !already_active {
-                                if config.target.as_ref() != Some(&device.id) {
-                                    let mut updated = config.clone();
-                                    updated.target = Some(device.id.clone());
-                                    state.save_config(&updated)?;
-                                    config = updated;
-                                }
-                                auto_pending = false;
+                            let job_active = job
+                                .as_ref()
+                                .is_some_and(|active| !active.stop.load(Ordering::Relaxed));
+                            if reduce_select_target(
+                                &mut config,
+                                &mut auto_pending,
+                                &mut pending,
+                                job_active,
+                                &device,
+                                matches!(call.request, Request::ReconnectNow),
+                                |updated| state.save_config(updated),
+                            )? == TargetTransition::Switch
+                            {
                                 target_name = Some(device.name.clone());
                                 rooms.mark(&device.id);
                                 if let Some(active) = &job {
@@ -1310,7 +1565,6 @@ fn run_with_scan(
                                         config.buffer_ms,
                                     );
                                 }
-                                pending = Some(device.clone());
                                 dirty = true;
                             }
                             json!({ "accepted": true, "target_id": device.id })
@@ -1355,15 +1609,13 @@ fn run_with_scan(
                             json!({ "mode": config.buffer_mode, "manual_ms": config.buffer_ms })
                         }
                         Request::Reconnect { enabled } => {
-                            if config.reconnect != *enabled {
-                                let mut updated = config.clone();
-                                updated.reconnect = *enabled;
-                                state.save_config(&updated)?;
-                                config = updated;
-                                retry.set_checked(*enabled);
+                            if reduce_toggle_reconnect(&mut config, *enabled, |updated| {
+                                state.save_config(updated)
+                            })? {
+                                retry.set_checked(config.reconnect);
                                 window.sync_options(&config);
                                 if let Some(active) = &job {
-                                    active.reconnect.store(*enabled, Ordering::Relaxed);
+                                    active.reconnect.store(config.reconnect, Ordering::Relaxed);
                                     active.worker.thread().unpark();
                                 }
                                 dirty = true;
@@ -1371,39 +1623,37 @@ fn run_with_scan(
                             json!({ "reconnect": config.reconnect })
                         }
                         Request::AutoConnect { enabled } => {
-                            if config.auto_connect != *enabled {
-                                let mut updated = config.clone();
-                                updated.auto_connect = *enabled;
-                                state.save_config(&updated)?;
-                                config = updated;
-                                auto.set_checked(*enabled);
+                            if reduce_toggle_auto_connect(
+                                &mut config,
+                                &mut auto_pending,
+                                *enabled,
+                                |updated| state.save_config(updated),
+                            )? {
+                                auto.set_checked(config.auto_connect);
                                 window.sync_options(&config);
-                                auto_pending &= *enabled;
                                 dirty = true;
                             }
                             json!({ "auto_connect": config.auto_connect })
                         }
                         Request::CheckUpdate => {
-                            if update_check_rx.is_none()
-                                && update_download_rx.is_none()
-                                && update_tracker.begin_check(true, Instant::now())
-                            {
-                                update_check_rx = Some(start_update_check(
-                                    update_hooks.check.clone(),
-                                    update_tracker.current().clone(),
-                                )?);
+                            if trigger_update_check(
+                                true,
+                                &mut update_tracker,
+                                &mut update_check_task,
+                                &update_download_task,
+                                &update_hooks,
+                                &state.log,
+                            ) {
                                 dirty = true;
                             }
                             update_tracker.snapshot()
                         }
                         Request::UpdateCheck { enabled } => {
-                            if config.update_check != *enabled {
-                                let mut updated = config.clone();
-                                updated.update_check = *enabled;
-                                state.save_config(&updated)?;
-                                config = updated;
-                                auto_update.set_checked(*enabled);
-                                update_tracker.set_enabled(*enabled, Instant::now());
+                            if reduce_toggle_update_check(&mut config, *enabled, |updated| {
+                                state.save_config(updated)
+                            })? {
+                                auto_update.set_checked(config.update_check);
+                                update_tracker.set_enabled(config.update_check, Instant::now());
                                 dirty = true;
                             }
                             json!({ "update_check": config.update_check })
@@ -1589,12 +1839,47 @@ fn run_with_scan(
         "TRAY cleanup started reason={reason} stream_worker={}",
         job.is_some()
     ));
+    // Signal EVERY worker in parallel immediately BEFORE joining any single worker.
+    global_stop.store(true, Ordering::Release);
+    update_download_cancel.store(true, Ordering::Release);
+    if let Some(active) = &job {
+        active.request_stop();
+    }
+    control.request_stop();
     drop(control_mark);
     drop(control_report);
-    drop(control);
-    let cleanup = job.map_or(Ok(()), Job::stop);
+    let mut incomplete_workers = Vec::new();
+    if !control.stop_bounded(CONTROL_STOP_TIMEOUT) {
+        incomplete_workers.push("control_pipe");
+    }
+    let cleanup = match job {
+        Some(active) => match active.stop_bounded(JOB_STOP_TIMEOUT) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                incomplete_workers.push("stream_worker");
+                Ok(())
+            }
+            Err(error) => Err(error),
+        },
+        None => Ok(()),
+    };
+    if let Some((_, handle)) = update_download_task.take()
+        && !join_handle_bounded(handle, UPDATE_STOP_TIMEOUT)
+    {
+        incomplete_workers.push("update_download");
+    }
+    if let Some((_, handle)) = update_check_task.take()
+        && !join_handle_bounded(handle, UPDATE_STOP_TIMEOUT)
+    {
+        incomplete_workers.push("update_check");
+    }
     drop(tray);
     drop(window);
+    let cleanup = if !incomplete_workers.is_empty() && cleanup.is_ok() {
+        Err(TeardownIncomplete(incomplete_workers.join(",")).into())
+    } else {
+        cleanup
+    };
     match &cleanup {
         Ok(()) => {
             let _ = state
@@ -1693,43 +1978,85 @@ fn show_tray_balloon(hwnd: HWND, icon_id: u32, title: &str, body: &str) -> bool 
     false
 }
 
+fn join_handle_bounded(handle: JoinHandle<()>, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while !handle.is_finished() && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(10));
+    }
+    if handle.is_finished() {
+        let _ = handle.join();
+        true
+    } else {
+        false
+    }
+}
+
+fn trigger_update_check(
+    manual: bool,
+    update_tracker: &mut UpdateTracker,
+    update_check_task: &mut Option<(mpsc::Receiver<Result<CheckOutcome>>, JoinHandle<()>)>,
+    update_download_task: &Option<(mpsc::Receiver<Result<VerifiedDownload>>, JoinHandle<()>)>,
+    update_hooks: &UpdateHooks,
+    log: &Log,
+) -> bool {
+    if update_check_task.is_some() || update_download_task.is_some() {
+        return false;
+    }
+    if !update_tracker.begin_check(manual, Instant::now()) {
+        return false;
+    }
+    match start_update_check(update_hooks.check.clone(), update_tracker.current().clone()) {
+        Ok(task) => {
+            *update_check_task = Some(task);
+        }
+        Err(error) => {
+            log.write(format!("start update check worker failed: {error:#}"));
+            update_tracker.apply_check_result(Err(error), diagnostics::utc_ms(), Instant::now());
+        }
+    }
+    true
+}
+
 fn start_update_check(
     checker: UpdateChecker,
     current: SemVer,
-) -> Result<mpsc::Receiver<Result<CheckOutcome>>> {
+) -> Result<(mpsc::Receiver<Result<CheckOutcome>>, JoinHandle<()>)> {
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("soundbridge-update-check".into())
         .spawn(move || {
             let _ = tx.send(checker(&current));
         })?;
-    Ok(rx)
+    Ok((rx, handle))
 }
 
 fn start_update_download(
     downloader: UpdateDownloader,
     root: PathBuf,
     release: ReleaseInfo,
-) -> Result<mpsc::Receiver<Result<VerifiedDownload>>> {
+    cancel: Arc<AtomicBool>,
+) -> Result<(mpsc::Receiver<Result<VerifiedDownload>>, JoinHandle<()>)> {
     let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
+    let handle = thread::Builder::new()
         .name("soundbridge-update-download".into())
         .spawn(move || {
-            let _ = tx.send(downloader(&root, &release));
+            let _ = tx.send(downloader(&root, &release, &cancel));
         })?;
-    Ok(rx)
+    Ok((rx, handle))
 }
 
-fn poll_worker<T>(
-    pending: &mut Option<mpsc::Receiver<Result<T>>>,
+fn poll_task<T>(
+    pending: &mut Option<(mpsc::Receiver<Result<T>>, JoinHandle<()>)>,
     disconnected_message: &str,
 ) -> Option<Result<T>> {
-    let result = match pending.as_ref()?.try_recv() {
+    let result = match pending.as_ref()?.0.try_recv() {
         Ok(result) => result,
         Err(mpsc::TryRecvError::Empty) => return None,
         Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("{disconnected_message}")),
     };
-    pending.take();
+    if let Some((_, handle)) = pending.take() {
+        let _ = join_handle_bounded(handle, Duration::from_millis(250));
+    }
     Some(result)
 }
 
