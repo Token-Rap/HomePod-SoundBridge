@@ -14,15 +14,17 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
 use plist::{Dictionary, Value};
-use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use zeroize::Zeroizing;
 
 use crate::adaptive::{Adaptive, Ping};
-use crate::capture::{Capture, FRAMES, FrameRead, Framer, PCM_BYTES, RATE, sample_bytes};
+use crate::capture::{
+    Capture, FRAMES, FrameRead, Framer, GROW_FLOOR, PCM_BYTES, RATE, sample_bytes,
+};
 use crate::channel::{Channel, Message, derive, nonce, random, success};
 use crate::diagnostics::{self, Mode, Phase, Trace, Window};
 use crate::discovery::Device;
 use crate::pairing::{self, Credentials};
+use crate::realtime::{RealtimeAudioGuard, TimerResolution};
 use crate::state::{BufferMode, Config, DEFAULT_BUFFER_MS, Log};
 
 #[cfg(test)]
@@ -45,6 +47,7 @@ const QUIET_DRAIN: Duration = Duration::from_secs(1);
 const QUIET_PEAK: f32 = 0.031_622_78;
 const PACKET_BYTES: usize = 12 + PCM_BYTES + 16 + 8;
 const FEEDBACK: Duration = Duration::from_secs(2);
+const GROW_STEP_FRAMES: u64 = 4;
 const PLIST: &[(&str, &str)] = &[("Content-Type", "application/x-apple-binary-plist")];
 
 #[derive(Debug)]
@@ -704,10 +707,32 @@ impl SendBuffer {
     }
 
     fn sample_at(&self, frame: u64) -> Duration {
+        self.sample_at_with_delta(frame, 0)
+    }
+
+    fn next_lag_delta(&self, available_frames: Option<usize>) -> i32 {
+        if self.lag_frames < self.target_lag {
+            1
+        } else if self.lag_frames > self.target_lag {
+            if available_frames.is_some_and(|available| available < GROW_FLOOR) {
+                return 0;
+            }
+            let step = (self.lag_frames - self.target_lag).min(GROW_STEP_FRAMES);
+            -(step as i32)
+        } else {
+            0
+        }
+    }
+
+    fn sample_at_with_delta(&self, frame: u64, lag_delta: i32) -> Duration {
+        let lag = self.lag_frames.saturating_add_signed(i64::from(lag_delta));
         Duration::from_nanos(
-            ((u128::from(frame) + u128::from(self.lag_frames)) * 1_000_000_000 / u128::from(RATE))
-                as u64,
+            ((u128::from(frame) + u128::from(lag)) * 1_000_000_000 / u128::from(RATE)) as u64,
         )
+    }
+
+    fn apply_lag_delta(&mut self, lag_delta: i32) {
+        self.lag_frames = self.lag_frames.saturating_add_signed(i64::from(lag_delta));
     }
 }
 
@@ -741,25 +766,6 @@ pub struct Stats {
     missed: u64,
     requested: u64,
     resent: u64,
-}
-
-struct TimerResolution(bool);
-
-impl TimerResolution {
-    fn start() -> Self {
-        // A process-local timer period request is cleared by Drop.
-        Self(unsafe { timeBeginPeriod(1) } == 0)
-    }
-}
-
-impl Drop for TimerResolution {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe {
-                timeEndPeriod(1);
-            }
-        }
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -833,6 +839,9 @@ fn run_session(
         _ => None,
     };
     let buffer = SendBuffer::new(receiver.render_ms, ms, auto.then(Adaptive::default), ping);
+    if let Some(capture) = capture {
+        capture.prepare_for_stream();
+    }
     let mut statistics = Stats::default();
     let mut metrics = Metrics::new(capture, &buffer);
     trace.event(Phase::Streaming, None);
@@ -940,6 +949,7 @@ impl Receiver {
     ) -> Result<()> {
         let Runtime { stop, log, trace } = runtime;
         let _timer = TimerResolution::start();
+        let _realtime = RealtimeAudioGuard::pro_audio();
         let mut framer = Framer::default();
         let origin = Instant::now();
         let mut frame = 0_u64;
@@ -950,13 +960,13 @@ impl Receiver {
         let mut next_report = origin + Duration::from_secs(30);
         let mut next_adjust = origin + Duration::from_secs(1);
         let mut late = Duration::ZERO;
-        let mut catching_up = false;
-        let mut burst_packets = 0;
         let automatic = buffer.automatic.is_some();
         let mut shown = buffer.actual_ms();
         log.write(format!(
-            "AirPlay scheduler: declared={DECLARED_MS} ms, network buffer={shown} ms, send lag={:.2} ms, automatic={automatic}",
+            "AirPlay scheduler: declared={DECLARED_MS} ms, network buffer={shown} ms, send lag={:.2} ms, automatic={automatic}, timer_1ms={}, realtime={}",
             buffer.sample_at(0).as_secs_f64() * 1_000.0,
+            _timer.active(),
+            _realtime.mode_label(),
         ));
         while !stop.load(Ordering::Relaxed) {
             self.check()?;
@@ -992,18 +1002,9 @@ impl Receiver {
             let now = Instant::now();
             let elapsed = now - origin;
             let at = metrics.at(now);
-            let sample_at = buffer.sample_at(frame);
-            let mut observed_deadline = Some(sample_at);
+            let pre_adjust_sample_at = buffer.sample_at(frame);
             if automatic {
-                if elapsed < sample_at {
-                    catching_up = false;
-                    burst_packets = 0;
-                }
-                if !catching_up {
-                    late = late.max(elapsed.saturating_sub(sample_at));
-                } else {
-                    observed_deadline = None;
-                }
+                late = late.max(elapsed.saturating_sub(pre_adjust_sample_at));
                 if now >= next_adjust {
                     if let Some(target) = buffer.update(now, late, &mut metrics.window) {
                         log.write(format!(
@@ -1012,10 +1013,6 @@ impl Receiver {
                     }
                     late = Duration::ZERO;
                     next_adjust = now + Duration::from_secs(1);
-                    if buffer.lag_frames > buffer.target_lag {
-                        buffer.lag_frames = buffer.target_lag;
-                        catching_up = true;
-                    }
                     let actual = buffer.actual_ms();
                     if actual != shown {
                         shown = actual;
@@ -1029,7 +1026,7 @@ impl Receiver {
             }
             let due_frames = (elapsed.as_nanos() * u128::from(RATE) / 1_000_000_000)
                 .saturating_sub(u128::from(buffer.lag_frames));
-            // Allow an intentional automatic catch-up burst, skipping only for longer stalls.
+            // Allow smooth automatic recovery, skipping only for prolonged stalls.
             let skip_threshold = if automatic { 2 * RATE } else { RATE / 10 };
             if due_frames.saturating_sub(u128::from(frame)) > u128::from(skip_threshold) {
                 let next = due_frames as u64 / FRAMES as u64 * FRAMES as u64;
@@ -1038,20 +1035,20 @@ impl Receiver {
                 metrics.window.skipped_packets += missed;
                 frame = next;
             }
-            let shrink = buffer.lag_frames < buffer.target_lag;
-            let sample_at = buffer.sample_at(frame + u64::from(shrink));
+            let lag_delta = buffer.next_lag_delta(capture.map(Capture::available_frames));
+            let sample_at = buffer.sample_at_with_delta(frame, lag_delta);
             if elapsed < sample_at {
                 thread::sleep((sample_at - elapsed).min(Duration::from_millis(5)));
                 continue;
             }
-            buffer.lag_frames += u64::from(shrink);
-            if shrink {
+            buffer.apply_lag_delta(lag_delta);
+            if lag_delta != 0 {
                 metrics.window.buffer_actual_ms = buffer.actual_ms();
             }
             let read = match capture {
                 Some(capture) => Some(
                     capture
-                        .read(&mut framer, &mut pcm, shrink)
+                        .read(&mut framer, &mut pcm, lag_delta)
                         .context(CaptureInterrupted)?,
                 ),
                 None => {
@@ -1099,13 +1096,11 @@ impl Receiver {
                 metrics.capture_packet(read, nonzero, elapsed < Duration::from_secs(1), at);
             }
             let window = &mut metrics.window;
-            // Recovering after an intentional retiming can make many old frames due at once.
-            // The pre-adjust deadline still exposes an actual scheduler stall.
-            if let Some(deadline) = observed_deadline
-                && let Some(submit) = submit
-            {
-                let deadline = deadline
-                    + Duration::from_nanos(u64::from(shrink) * 1_000_000_000 / u64::from(RATE));
+            if let Some(submit) = submit {
+                let deadline = pre_adjust_sample_at
+                    + Duration::from_nanos(
+                        u64::from(lag_delta.max(0) as u32) * 1_000_000_000 / u64::from(RATE),
+                    );
                 let schedule_us = elapsed
                     .saturating_sub(deadline)
                     .as_micros()
@@ -1143,13 +1138,6 @@ impl Receiver {
                 }
             }
             frame += FRAMES as u64;
-            if automatic {
-                burst_packets += 1;
-                if burst_packets == 25 {
-                    thread::sleep(Duration::from_millis(2));
-                    burst_packets = 0;
-                }
-            }
             if now >= next_report {
                 stats.timing = self.timing_count.load(Ordering::Relaxed);
                 log.write(format!(
@@ -1237,6 +1225,68 @@ mod tests {
         assert_eq!(&first[PACKET_BYTES - 8..], &[0; 8]);
         assert_eq!(&second[PACKET_BYTES - 8..], &1_u64.to_le_bytes());
         assert_ne!(&first[12..12 + PCM_BYTES], &second[12..12 + PCM_BYTES]);
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_buffer_ramp_up_never_drains_capture_into_padding() -> Result<()> {
+        let mut buffer = SendBuffer::new(70, 60, Some(Adaptive::default()), None);
+        let (capture, feed) = Capture::synthetic_silence();
+        let mut framer = Framer::default();
+        let mut pcm = [0; PCM_BYTES];
+
+        // Prime capture queue at steady-state depth (~1,056 frames).
+        feed(1_056);
+        // Simulate a sharp automatic buffer target increase (60 ms -> 400 ms).
+        buffer.target_lag = SendBuffer::lag_for(buffer.deadline_ms, 400);
+        assert!(buffer.lag_frames > buffer.target_lag);
+
+        // Verify low-queue safety floor blocks lag step-down before draining capture.
+        assert_eq!(buffer.next_lag_delta(Some(GROW_FLOOR - 1)), 0);
+        assert!(buffer.next_lag_delta(Some(GROW_FLOOR)) < 0);
+
+        let mut frame = 0_u64;
+        let mut prev_time = buffer.sample_at(0);
+        let mut produced_frames_acc = 0.0_f64;
+        let mut min_available = usize::MAX;
+        let mut packets = 0_u64;
+
+        while buffer.lag_frames > buffer.target_lag {
+            let lag_delta = buffer.next_lag_delta(Some(capture.available_frames()));
+            assert!(
+                lag_delta <= 0,
+                "expected smooth non-positive lag_delta while growing (available={})",
+                capture.available_frames()
+            );
+            let sample_at = buffer.sample_at_with_delta(frame, lag_delta);
+            let dt = sample_at.saturating_sub(prev_time);
+            prev_time = prev_time.max(sample_at);
+            produced_frames_acc += dt.as_secs_f64() * f64::from(RATE);
+            let newly_captured = produced_frames_acc.floor() as usize;
+            produced_frames_acc -= newly_captured as f64;
+            if newly_captured > 0 {
+                feed(newly_captured);
+            }
+            buffer.apply_lag_delta(lag_delta);
+            let read = capture.read(&mut framer, &mut pcm, lag_delta)?;
+            assert!(
+                !read.padded,
+                "buffer ramp-up caused zero-padding at packet {packets} (available={})",
+                read.available
+            );
+            min_available = min_available.min(read.available);
+            frame += FRAMES as u64;
+            packets += 1;
+            assert!(packets < 10_000, "ramp-up did not converge");
+        }
+
+        assert_eq!(buffer.actual_ms(), 400);
+        let (_, _, dropped, _) = capture.counters();
+        assert_eq!(dropped, 0, "ramp-up must not drop captured frames");
+        assert!(
+            min_available >= GROW_FLOOR,
+            "capture queue dipped below safe floor during ramp-up (min_available={min_available}, floor={GROW_FLOOR})"
+        );
         Ok(())
     }
 }
