@@ -34,11 +34,12 @@ const UI_TIMEOUT: Duration = Duration::from_secs(5);
 const EXIT_TIMEOUT: u32 = 20_000;
 
 pub const HELP: &str =
-    "ctl status | devices | refresh | disconnect | mark | open-summary | open-logs | quit
+    "ctl status | devices | refresh | disconnect | mark | open-summary | open-logs | check-update | quit
 ctl connect <receiver>
 ctl buffer auto | manual <15..400>
 ctl reconnect on | off | now
 ctl auto-connect on | off
+ctl update-check on | off
 ctl window show | hide";
 
 #[derive(Serialize, Deserialize)]
@@ -54,6 +55,8 @@ pub enum Request {
     Reconnect { enabled: bool },
     ReconnectNow,
     AutoConnect { enabled: bool },
+    CheckUpdate,
+    UpdateCheck { enabled: bool },
     Show,
     Hide,
     Mark,
@@ -83,6 +86,10 @@ impl Request {
                 enabled: parse_switch(setting)?,
             },
             ["auto-connect", setting] => Self::AutoConnect {
+                enabled: parse_switch(setting)?,
+            },
+            ["check-update"] => Self::CheckUpdate,
+            ["update-check", setting] => Self::UpdateCheck {
                 enabled: parse_switch(setting)?,
             },
             ["window", "show"] => Self::Show,
@@ -686,6 +693,25 @@ mod tests {
         );
         std::fs::remove_dir(&other)?;
         std::fs::remove_dir(&root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn update_control_commands_parse_and_validate() -> Result<()> {
+        assert!(matches!(
+            Request::parse(&["check-update"])?,
+            Request::CheckUpdate
+        ));
+        assert!(matches!(
+            Request::parse(&["update-check", "on"])?,
+            Request::UpdateCheck { enabled: true }
+        ));
+        assert!(matches!(
+            Request::parse(&["update-check", "off"])?,
+            Request::UpdateCheck { enabled: false }
+        ));
+        assert!(Request::parse(&["update-check", "maybe"]).is_err());
+        assert!(Request::parse(&["check-update", "extra"]).is_err());
         Ok(())
     }
 }

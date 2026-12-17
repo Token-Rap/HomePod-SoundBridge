@@ -56,6 +56,8 @@ const RECONNECT: usize = 110;
 const MARK_DROPOUT: usize = 111;
 const OPEN_SUMMARY: usize = 112;
 const OPEN_LOGS: usize = 113;
+const UPDATE_PRIMARY: usize = 114;
+const UPDATE_RELEASE: usize = 115;
 
 const TARGET_LABEL: usize = 201;
 const STATUS_LABEL: usize = 202;
@@ -65,9 +67,12 @@ const DEVICES_META_LABEL: usize = 205;
 const DIAG_NOTE_LABEL: usize = 206;
 const SECTION_LABEL: usize = 207;
 const MUTED_LABEL: usize = 208;
+const UPDATE_TITLE_LABEL: usize = 209;
+const UPDATE_DETAIL_LABEL: usize = 210;
 
 const WINDOW_W: i32 = 520;
 const WINDOW_H: i32 = 670;
+const WINDOW_H_BANNER: i32 = 748;
 const DEVICE_ROW_H: i32 = 46;
 
 // Light Fluent-inspired studio palette built around SoundBridge ocean teal.
@@ -207,6 +212,15 @@ pub struct DeviceRow {
     pub is_connected: bool,
 }
 
+pub struct UpdateBanner<'a> {
+    pub title: &'a str,
+    pub detail: &'a str,
+    pub primary_label: Option<&'a str>,
+    pub primary_enabled: bool,
+    pub secondary_label: &'a str,
+    pub is_error: bool,
+}
+
 pub struct ViewState<'a> {
     pub target: &'a str,
     pub status: &'a str,
@@ -223,6 +237,7 @@ pub struct ViewState<'a> {
     pub mark_busy: bool,
     pub report_busy: bool,
     pub diag_note: &'a str,
+    pub update_banner: Option<UpdateBanner<'a>>,
 }
 
 pub enum Action {
@@ -236,6 +251,8 @@ pub enum Action {
     MarkDropout,
     OpenSummary,
     OpenLogs,
+    UpdatePrimary,
+    UpdateSecondary,
 }
 
 pub fn show_existing(root: &Path) -> bool {
@@ -488,6 +505,8 @@ struct Brushes {
     canvas: HBRUSH,
     card: HBRUSH,
     disabled: HBRUSH,
+    teal_soft: HBRUSH,
+    rose_soft: HBRUSH,
 }
 
 impl Brushes {
@@ -497,6 +516,8 @@ impl Brushes {
                 canvas: CreateSolidBrush(BG_CANVAS),
                 card: CreateSolidBrush(BG_CARD),
                 disabled: CreateSolidBrush(BG_DISABLED),
+                teal_soft: CreateSolidBrush(TEAL_SOFT_BG),
+                rose_soft: CreateSolidBrush(ROSE_BG),
             }
         }
     }
@@ -505,7 +526,13 @@ impl Brushes {
 impl Drop for Brushes {
     fn drop(&mut self) {
         unsafe {
-            for brush in [self.canvas, self.card, self.disabled] {
+            for brush in [
+                self.canvas,
+                self.card,
+                self.disabled,
+                self.teal_soft,
+                self.rose_soft,
+            ] {
                 if !brush.is_null() {
                     DeleteObject(brush);
                 }
@@ -530,6 +557,8 @@ struct WindowContext {
     save_feedback_error: Cell<bool>,
     devices: RefCell<Vec<DeviceRow>>,
     scanning: Cell<bool>,
+    update_banner_visible: Cell<bool>,
+    update_banner_error: Cell<bool>,
 }
 
 impl WindowContext {
@@ -569,6 +598,10 @@ pub struct MainWindow {
     diag_note: HWND,
     mark_btn: HWND,
     report_btn: HWND,
+    update_title: HWND,
+    update_detail: HWND,
+    update_primary_btn: HWND,
+    update_release_btn: HWND,
 }
 
 impl MainWindow {
@@ -702,6 +735,8 @@ impl MainWindow {
             save_feedback_error: Cell::new(false),
             devices: RefCell::new(Vec::new()),
             scanning: Cell::new(true),
+            update_banner_visible: Cell::new(false),
+            update_banner_error: Cell::new(false),
         });
 
         let mut window = Self {
@@ -726,6 +761,10 @@ impl MainWindow {
             diag_note: null_mut(),
             mark_btn: null_mut(),
             report_btn: null_mut(),
+            update_title: null_mut(),
+            update_detail: null_mut(),
+            update_primary_btn: null_mut(),
+            update_release_btn: null_mut(),
         };
 
         // The HWND belongs to this thread. MainWindow keeps the context alive through DestroyWindow.
@@ -1067,6 +1106,44 @@ impl MainWindow {
             },
         )?;
 
+        // Card 5: Update Notification Banner (y = 664..732, shown only when active)
+        window.update_title = create(
+            w!("Static"),
+            "",
+            SS_NOPREFIX | SS_ENDELLIPSIS,
+            0,
+            UPDATE_TITLE_LABEL,
+            fonts.section,
+            [42, 675, 224, 20],
+        )?;
+        window.update_detail = create(
+            w!("Static"),
+            "",
+            SS_NOPREFIX | SS_ENDELLIPSIS,
+            0,
+            UPDATE_DETAIL_LABEL,
+            fonts.small,
+            [42, 697, 224, 24],
+        )?;
+        window.update_primary_btn =
+            make_button("", UPDATE_PRIMARY, ButtonKind::Primary, [272, 683, 118, 30])?;
+        window.update_release_btn = make_button(
+            "",
+            UPDATE_RELEASE,
+            ButtonKind::Secondary,
+            [396, 683, 88, 30],
+        )?;
+        unsafe {
+            for control in [
+                window.update_title,
+                window.update_detail,
+                window.update_primary_btn,
+                window.update_release_btn,
+            ] {
+                ShowWindow(control, SW_HIDE);
+            }
+        }
+
         Ok(window)
     }
 
@@ -1132,6 +1209,8 @@ impl MainWindow {
             MARK_DROPOUT => Some(Action::MarkDropout),
             OPEN_SUMMARY => Some(Action::OpenSummary),
             OPEN_LOGS => Some(Action::OpenLogs),
+            UPDATE_PRIMARY => Some(Action::UpdatePrimary),
+            UPDATE_RELEASE => Some(Action::UpdateSecondary),
             _ => None,
         }
     }
@@ -1241,7 +1320,112 @@ impl MainWindow {
         }
         set_text(self.diag_note, view.diag_note);
 
-        if tone_changed || pill_changed {
+        let banner_visible = view.update_banner.is_some();
+        let banner_toggled =
+            self.context.update_banner_visible.replace(banner_visible) != banner_visible;
+        let banner_error = view
+            .update_banner
+            .as_ref()
+            .is_some_and(|banner| banner.is_error);
+        let banner_error_changed =
+            self.context.update_banner_error.replace(banner_error) != banner_error;
+
+        if banner_toggled {
+            let target_h = if banner_visible {
+                WINDOW_H_BANNER
+            } else {
+                WINDOW_H
+            };
+            let mut rect = RECT {
+                left: 0,
+                top: 0,
+                right: self.context.scale(WINDOW_W),
+                bottom: self.context.scale(target_h),
+            };
+            unsafe {
+                AdjustWindowRectExForDpi(
+                    &mut rect,
+                    STYLE,
+                    0,
+                    WS_EX_CONTROLPARENT,
+                    self.context.dpi,
+                );
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    rect.right - rect.left,
+                    rect.bottom - rect.top,
+                    SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+        }
+
+        if let Some(banner) = &view.update_banner {
+            let text_w = if banner.primary_label.is_some() {
+                224
+            } else {
+                348
+            };
+            unsafe {
+                SetWindowPos(
+                    self.update_title,
+                    null_mut(),
+                    self.context.scale(42),
+                    self.context.scale(675),
+                    self.context.scale(text_w),
+                    self.context.scale(20),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+                SetWindowPos(
+                    self.update_detail,
+                    null_mut(),
+                    self.context.scale(42),
+                    self.context.scale(697),
+                    self.context.scale(text_w),
+                    self.context.scale(24),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            set_text(self.update_title, banner.title);
+            set_text(self.update_detail, banner.detail);
+            set_text(self.update_release_btn, banner.secondary_label);
+            unsafe {
+                ShowWindow(self.update_title, SW_SHOWNOACTIVATE);
+                ShowWindow(self.update_detail, SW_SHOWNOACTIVATE);
+                ShowWindow(self.update_release_btn, SW_SHOWNOACTIVATE);
+                if let Some(primary) = banner.primary_label {
+                    set_text(self.update_primary_btn, primary);
+                    EnableWindow(self.update_primary_btn, i32::from(banner.primary_enabled));
+                    ShowWindow(self.update_primary_btn, SW_SHOWNOACTIVATE);
+                    InvalidateRect(self.update_primary_btn, null(), 0);
+                } else {
+                    set_text(self.update_primary_btn, "");
+                    ShowWindow(self.update_primary_btn, SW_HIDE);
+                }
+                InvalidateRect(self.update_title, null(), 0);
+                InvalidateRect(self.update_detail, null(), 0);
+                InvalidateRect(self.update_release_btn, null(), 0);
+            }
+        } else {
+            set_text(self.update_title, "");
+            set_text(self.update_detail, "");
+            set_text(self.update_primary_btn, "");
+            set_text(self.update_release_btn, "");
+            unsafe {
+                for control in [
+                    self.update_title,
+                    self.update_detail,
+                    self.update_primary_btn,
+                    self.update_release_btn,
+                ] {
+                    ShowWindow(control, SW_HIDE);
+                }
+            }
+        }
+
+        if tone_changed || pill_changed || banner_toggled || banner_error_changed {
             unsafe {
                 InvalidateRect(self.hwnd, null(), 0);
                 InvalidateRect(self.status, null(), 0);
@@ -1631,6 +1815,35 @@ unsafe extern "system" fn window_proc(
                     }
                     return context.brushes.disabled as LRESULT;
                 }
+                if matches!(id, UPDATE_TITLE_LABEL | UPDATE_DETAIL_LABEL) {
+                    let is_error = context.update_banner_error.get();
+                    let (bg, brush, fg) = if is_error {
+                        (
+                            ROSE_BG,
+                            context.brushes.rose_soft,
+                            if id == UPDATE_TITLE_LABEL {
+                                ROSE_TEXT
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        )
+                    } else {
+                        (
+                            TEAL_SOFT_BG,
+                            context.brushes.teal_soft,
+                            if id == UPDATE_TITLE_LABEL {
+                                TEAL_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            },
+                        )
+                    };
+                    unsafe {
+                        SetBkColor(hdc, bg);
+                        SetTextColor(hdc, fg);
+                    }
+                    return brush as LRESULT;
+                }
                 let color = match id {
                     TARGET_LABEL => TEXT_PRIMARY,
                     STATUS_LABEL => context.tone.get().colors().1,
@@ -1717,6 +1930,8 @@ unsafe extern "system" fn window_proc(
                         | MARK_DROPOUT
                         | OPEN_SUMMARY
                         | OPEN_LOGS
+                        | UPDATE_PRIMARY
+                        | UPDATE_RELEASE
                 ) =>
         {
             // Queue the action so the tray loop owns all config and connection changes.
@@ -1863,6 +2078,19 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
     for card in [card1, card2, card3, card4] {
         unsafe { fill_round_rect(mem_dc, card, card_radius, BG_CARD, Some(BORDER_CARD)) };
     }
+    if ctx.update_banner_visible.get() {
+        let banner = ctx.rect(20, 664, 480, 68);
+        let (bg, border, stripe_color) = if ctx.update_banner_error.get() {
+            (ROSE_BG, ROSE_BORDER, ROSE_ACCENT)
+        } else {
+            (TEAL_SOFT_BG, TEAL_SOFT_BORDER, TEAL_PRIMARY)
+        };
+        unsafe {
+            fill_round_rect(mem_dc, banner, card_radius, bg, Some(border));
+            let stripe = ctx.rect(28, 676, 4, 44);
+            fill_round_rect(mem_dc, stripe, ctx.scale(2), stripe_color, None);
+        }
+    }
 
     // Card 1 vertical accent stripe & anti-aliased status dot.
     let (accent, _, _, _) = ctx.tone.get().colors();
@@ -1927,7 +2155,17 @@ unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
     let hovered = !disabled && (data & 0x100 != 0);
 
     // Paint clean card surface behind rounded corners.
-    unsafe { FillRect(hdc, &rc, ctx.brushes.card) };
+    let ctrl_id = unsafe { GetDlgCtrlID(item.hwndItem) } as usize;
+    let surface = if matches!(ctrl_id, UPDATE_PRIMARY | UPDATE_RELEASE) {
+        if ctx.update_banner_error.get() {
+            ctx.brushes.rose_soft
+        } else {
+            ctx.brushes.teal_soft
+        }
+    } else {
+        ctx.brushes.card
+    };
+    unsafe { FillRect(hdc, &rc, surface) };
 
     let (fill, border, text_color) = if disabled {
         (BG_DISABLED, Some(BORDER_CARD), TEXT_DISABLED)

@@ -18,6 +18,7 @@ HomePod SoundBridge captures audio from the default Windows playback device via 
 - **Adaptive & Manual Buffering (`15–400 ms`)** — Automatic mode starts at `60 ms` and adapts continuously to network timing and retransmission requests; or lock in a manual target from `15` to `400 ms`.
 - **Resilient Connection Lifecycle** — Optional **Auto-connect on launch**, independent **Auto-reconnect on drop** with `2–30 s` backoff, and pre-playback idle checks so active HomePod playback is respected.
 - **Privacy-First Local Dropout Diagnostics** — Mark an audio glitch directly from the main window, tray menu, or CLI and inspect a local timing/retransmission summary. All diagnostics stay on your PC; audio samples and PINs are never recorded.
+- **Privacy-First Update Notifications** — Background checks against official GitHub Releases over HTTPS (no telemetry or identifiers), native Windows tray notification, an in-window update banner, tray menu triggers, and SHA-256 verified downloads without silent auto-install.
 - **Agent-Ready Local CLI (`ctl`)** — Deterministic JSON IPC over user- and session-scoped Windows named pipes for PowerShell automation and AI agent skills.
 
 ## Desktop Interface
@@ -58,6 +59,13 @@ HomePod SoundBridge captures audio from the default Windows playback device via 
 - Toggle **Auto-connect on launch** and **Auto-reconnect on drop** (enabled by default with 2–30 s backoff) from either the main window or the tray menu. HomePod SoundBridge checks whether the receiver already reports an active session before opening audio.
 - Choose **Auto buffer** (automatic buffering, starting at 60 ms) or enter a manual value between `15` and `400 ms` and click **Save Buffer**. Changes apply on the next connection attempt (including automatic reconnects) while the current session keeps its active setting. Switching back to automatic preserves your previous manual value.
 
+### Update Notifications & Safe Downloads
+
+- HomePod SoundBridge checks `https://api.github.com/repos/Token-Rap/HomePod-SoundBridge/releases/latest` over HTTPS shortly after launch and every 6 hours in the background, without blocking audio streaming or the UI. Only stable releases newer than the installed version (via SemVer comparison, ignoring drafts and prereleases) trigger a notification, and each version is pushed at most once across restarts.
+- When a newer version is available, HomePod SoundBridge pushes a native Windows tray notification, updates the tray menu item (**Update Available vX.Y.Z**), and displays an update banner in the main window with **Download Update** and **Open Release** actions.
+- Clicking **Download Update** fetches the Windows x64 ZIP and its `.sha256` manifest over HTTPS from trusted GitHub hosts, verifies the SHA-256 digest before finalizing the file under `%LOCALAPPDATA%\HomePodCastRust\updates\`, and opens the folder so you can quit and replace the binary manually. HomePod SoundBridge never silently replaces the running executable, and if checksum verification fails or release assets are unavailable, it falls back cleanly to the GitHub Release page.
+- Toggle automatic checks anytime via **Auto-check for updates** in the tray menu or `ctl update-check on` / `ctl update-check off`, or run an on-demand check via **Check for Updates**, `ctl check-update`, or standalone `.\HomePodSoundBridge.exe check-update`.
+
 ---
 
 ## Agent Skills & CLI Control (`ctl`)
@@ -78,12 +86,13 @@ $app = '.\HomePodSoundBridge.exe'
 
 | Command after `HomePodSoundBridge.exe` | Action |
 | --- | --- |
-| `ctl status` | Read connection phase, saved receiver and toggles, effective buffer, window visibility, and discovery state. |
+| `ctl status` | Read connection phase, saved receiver and toggles, effective buffer, window visibility, discovery state, and latest update status. |
 | `ctl devices`, `ctl refresh` | Read the discovered receiver list or start a fresh scan. Wait for `scanning` to become `false` and inspect `last_result`. |
 | `ctl connect <receiver>`, `ctl disconnect` | Start or stop the tray stream using a receiver ID or an exact unique display name. |
 | `ctl buffer auto`, `ctl buffer manual <ms>` | Save the next connection's buffer mode (`15..400` ms). Switching to automatic retains the manual value. |
 | `ctl reconnect on`, `ctl reconnect off`, `ctl reconnect now` | Toggle automatic retry or request an immediate reconnect to the saved receiver currently visible in discovery. |
 | `ctl auto-connect on`, `ctl auto-connect off` | Save whether the next tray launch automatically connects. |
+| `ctl check-update`, `ctl update-check on`, `ctl update-check off` | Trigger an asynchronous GitHub Releases update check or toggle automatic background update checks. |
 | `ctl window show`, `ctl window hide` | Show or hide the desktop control window. |
 | `ctl mark`, `ctl open-summary`, `ctl open-logs` | Save a dropout marker, open the diagnostic summary, or open the local diagnostics directory. |
 | `ctl quit` | Request clean teardown and wait for the tray process to exit. |
