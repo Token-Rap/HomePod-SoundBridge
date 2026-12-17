@@ -13,6 +13,7 @@ use crate::stream::mock::{mock_device, serve_cast};
 
 pub(super) struct MenuCommands {
     pub tray: usize,
+    pub check_update: u32,
     pub mark: u32,
     pub report: u32,
     pub quit: u32,
@@ -96,6 +97,21 @@ fn collect_child_texts(window: HWND) -> Vec<String> {
     texts
 }
 
+fn noop_update_hooks() -> UpdateHooks {
+    UpdateHooks {
+        check: Arc::new(|current| {
+            Ok(CheckOutcome::UpToDate {
+                current: current.clone(),
+                latest: Some(current.clone()),
+            })
+        }),
+        download: Arc::new(|_, _| anyhow::bail!("unexpected download in noop hooks")),
+        notify: Arc::new(|_, _, _, _| {}),
+        open_url: Arc::new(|_| Ok(())),
+        open_folder: Arc::new(|_| Ok(())),
+    }
+}
+
 fn run_case(
     root: &Path,
     show: bool,
@@ -103,7 +119,15 @@ fn run_case(
     exit: TestExit,
     verify: impl FnOnce(HWND, &MenuCommands) -> Result<()>,
 ) -> Result<()> {
-    run_case_with_locale(root, show, scan, UiLocale::Zh, exit, verify)
+    run_case_with_options(
+        root,
+        show,
+        scan,
+        noop_update_hooks(),
+        UiLocale::Zh,
+        exit,
+        verify,
+    )
 }
 
 fn run_case_with_locale(
@@ -114,12 +138,32 @@ fn run_case_with_locale(
     exit: TestExit,
     verify: impl FnOnce(HWND, &MenuCommands) -> Result<()>,
 ) -> Result<()> {
+    run_case_with_options(root, show, scan, noop_update_hooks(), locale, exit, verify)
+}
+
+fn run_case_with_options(
+    root: &Path,
+    show: bool,
+    scan: Scan,
+    update_hooks: UpdateHooks,
+    locale: UiLocale,
+    exit: TestExit,
+    verify: impl FnOnce(HWND, &MenuCommands) -> Result<()>,
+) -> Result<()> {
     let app_root = root.to_owned();
     let (command_tx, command_rx) = mpsc::channel();
     let app = thread::spawn(move || -> Result<()> {
         let state = State::start(app_root, "tray-ui-test")?;
         let config = state.load_config()?;
-        let result = run_with_scan(&state, config, show, scan, locale, Some(command_tx));
+        let result = run_with_scan(
+            &state,
+            config,
+            show,
+            scan,
+            update_hooks,
+            locale,
+            Some(command_tx),
+        );
         let cleanup = state.finish(&result);
         result.and(cleanup)
     });
@@ -574,6 +618,126 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
         .context("expected receiver to accept teardown during tray cleanup")?;
     ensure!(teardown.contains("TRAY cleanup complete reason=tray_menu"));
     println!("Active loopback receiver acknowledged TEARDOWN during tray cleanup");
+
+    // Verify end-to-end update notification push, deduplication, banner UI, verified download, and ctl commands.
+    let notified = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let opened_urls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let opened_folders = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+    let mock_release = ReleaseInfo {
+        version: SemVer::parse("9.9.9")?,
+        tag: "v9.9.9".into(),
+        title: "HomePod SoundBridge v9.9.9".into(),
+        html_url: "https://github.com/Token-Rap/HomePod-SoundBridge/releases/tag/v9.9.9".into(),
+        published_at: Some("2026-12-17T08:00:00Z".into()),
+        assets: Some(update::ReleaseAssets {
+            zip_name: update::EXPECTED_ZIP_ASSET.into(),
+            zip_url: "https://github.com/Token-Rap/HomePod-SoundBridge/releases/download/v9.9.9/HomePod-SoundBridge-windows-x64.zip".into(),
+            zip_size: 4096,
+            sha256_url: "https://github.com/Token-Rap/HomePod-SoundBridge/releases/download/v9.9.9/HomePod-SoundBridge-windows-x64.zip.sha256".into(),
+        }),
+    };
+    let check_release = mock_release.clone();
+    let notified_hook = notified.clone();
+    let url_hook = opened_urls.clone();
+    let folder_hook = opened_folders.clone();
+    let mock_hooks = UpdateHooks {
+        check: Arc::new(move |_| Ok(CheckOutcome::UpdateAvailable(check_release.clone()))),
+        download: Arc::new(|data_root, release| {
+            let dir = data_root.join("updates").join(&release.tag);
+            fs::create_dir_all(&dir)?;
+            let zip = dir.join(update::EXPECTED_ZIP_ASSET);
+            fs::write(&zip, b"mock verified zip archive")?;
+            let hash = update::verify_sha256_bytes(
+                b"mock verified zip archive",
+                &hex::encode(<sha2::Sha256 as sha2::Digest>::digest(
+                    b"mock verified zip archive",
+                )),
+            )?;
+            Ok(VerifiedDownload {
+                version: release.version.clone(),
+                zip_path: zip,
+                sha256: hash,
+            })
+        }),
+        notify: Arc::new(move |_, _, title, body| {
+            notified_hook
+                .lock()
+                .unwrap()
+                .push((title.to_string(), body.to_string()));
+        }),
+        open_url: Arc::new(move |url| {
+            url_hook.lock().unwrap().push(url.to_string());
+            Ok(())
+        }),
+        open_folder: Arc::new(move |path| {
+            folder_hook.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        }),
+    };
+    run_case_with_options(
+        &root,
+        true,
+        Arc::new(|| Ok(Vec::new())),
+        mock_hooks,
+        UiLocale::Zh,
+        TestExit::TrayMenu,
+        |window, commands| {
+            let ctl = |args: &[&str]| -> Result<Value> {
+                let reply = control::invoke(&root, Request::parse(args)?)
+                    .with_context(|| format!("ctl {}", args.join(" ")))?;
+                ensure!(reply["protocol"] == 1 && reply["ok"] == true);
+                Ok(reply["data"].clone())
+            };
+            ensure!(ctl(&["status"])?["update"]["enabled"] == true);
+            ensure!(ctl(&["update-check", "off"])?["update_check"] == false);
+            ensure!(ctl(&["update-check", "on"])?["update_check"] == true);
+
+            // Trigger check via tray menu command.
+            commands.post(commands.check_update)?;
+            wait_for("update banner shows v9.9.9", || {
+                has_text(window, "发现新版本 · v9.9.9")
+                    && ctl(&["status"]).is_ok_and(|s| {
+                        s["update"]["status"] == "available"
+                            && s["update"]["latest_version"] == "9.9.9"
+                    })
+            })?;
+            ensure!(
+                notified.lock().unwrap().len() == 1,
+                "expected exactly one tray balloon notification for v9.9.9"
+            );
+            let persisted: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
+            ensure!(persisted.last_notified_version.as_deref() == Some("9.9.9"));
+
+            // Re-checking via ctl must NOT spam a duplicate balloon notification.
+            let _ = ctl(&["check-update"])?;
+            wait_for("second update check settles", || {
+                ctl(&["status"]).is_ok_and(|s| s["update"]["checking"] == false)
+            })?;
+            ensure!(
+                notified.lock().unwrap().len() == 1,
+                "duplicate balloon notification was sent for already-notified version"
+            );
+
+            // Click Open Release button on banner.
+            click(window, w!("查看发布页"))?;
+            wait_for("open release URL invoked", || {
+                opened_urls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|u| u.ends_with("/releases/tag/v9.9.9"))
+            })?;
+
+            // Click Download Update button on banner.
+            click(window, w!("下载并更新"))?;
+            wait_for("verified update downloaded and folder opened", || {
+                has_text(window, "v9.9.9 已校验就绪")
+                    && ctl(&["status"]).is_ok_and(|s| s["update"]["status"] == "downloaded")
+                    && !opened_folders.lock().unwrap().is_empty()
+            })?;
+            Ok(())
+        },
+    )?;
     fs::remove_dir_all(root)?;
     Ok(())
 }
@@ -839,4 +1003,63 @@ fn english_locale_labels_have_no_cjk_characters() {
     ] {
         assert!(!contains_cjk(&friendly_model(model, UiLocale::En)));
     }
+
+    let now = Instant::now();
+    let current = SemVer::parse("0.2.0").unwrap();
+    let release = ReleaseInfo {
+        version: SemVer::parse("0.2.1").unwrap(),
+        tag: "v0.2.1".into(),
+        title: "HomePod SoundBridge v0.2.1".into(),
+        html_url: "https://github.com/Token-Rap/HomePod-SoundBridge/releases/tag/v0.2.1".into(),
+        published_at: None,
+        assets: Some(update::ReleaseAssets {
+            zip_name: update::EXPECTED_ZIP_ASSET.into(),
+            zip_url: "https://github.com/Token-Rap/HomePod-SoundBridge/releases/download/v0.2.1/HomePod-SoundBridge-windows-x64.zip".into(),
+            zip_size: 1024,
+            sha256_url: "https://github.com/Token-Rap/HomePod-SoundBridge/releases/download/v0.2.1/HomePod-SoundBridge-windows-x64.zip.sha256".into(),
+        }),
+    };
+    let (balloon_title, balloon_body) = update_balloon_copy(&release, &current, UiLocale::En);
+    assert!(!contains_cjk(&balloon_title));
+    assert!(!contains_cjk(&balloon_body));
+
+    let mut tracker = UpdateTracker::new(current.clone(), true, None, now);
+    let check_english_ui = |tracker: &UpdateTracker| {
+        let (menu_label, _) = update_menu_state(tracker, UiLocale::En);
+        assert!(!contains_cjk(&menu_label));
+        if let Some(banner) = update_banner_copy(tracker, UiLocale::En) {
+            assert!(!contains_cjk(&banner.title));
+            assert!(!contains_cjk(&banner.detail));
+            assert!(!contains_cjk(&banner.secondary_label));
+            if let Some(primary) = &banner.primary_label {
+                assert!(!contains_cjk(primary));
+            }
+        }
+    };
+    check_english_ui(&tracker);
+    tracker.begin_check(true, now);
+    check_english_ui(&tracker);
+    tracker.apply_check_result(
+        Ok(CheckOutcome::UpToDate {
+            current: current.clone(),
+            latest: Some(current.clone()),
+        }),
+        100,
+        now,
+    );
+    check_english_ui(&tracker);
+    tracker.begin_check(true, now);
+    tracker.apply_check_result(Ok(CheckOutcome::UpdateAvailable(release.clone())), 200, now);
+    check_english_ui(&tracker);
+    let _ = tracker.begin_download();
+    check_english_ui(&tracker);
+    tracker.apply_download_result(Err(anyhow::anyhow!("checksum mismatch")));
+    check_english_ui(&tracker);
+    let _ = tracker.begin_download();
+    tracker.apply_download_result(Ok(VerifiedDownload {
+        version: release.version,
+        zip_path: PathBuf::from(r"C:\Temp\HomePod-SoundBridge-windows-x64.zip"),
+        sha256: "a".repeat(64),
+    }));
+    check_english_ui(&tracker);
 }

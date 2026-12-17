@@ -135,6 +135,8 @@ pub struct Config {
     pub buffer_mode: BufferMode,
     pub buffer_ms: u32,
     pub sender_id: Uuid,
+    pub update_check: bool,
+    pub last_notified_version: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -154,6 +156,8 @@ impl Default for Config {
             buffer_mode: BufferMode::Auto,
             buffer_ms: DEFAULT_BUFFER_MS,
             sender_id: Uuid::new_v4(),
+            update_check: true,
+            last_notified_version: None,
         }
     }
 }
@@ -399,6 +403,23 @@ mod tests {
         let encrypted = dpapi(data, true)?;
         assert_ne!(encrypted.as_slice(), data);
         assert_eq!(dpapi(&encrypted, false)?.as_slice(), data);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_config_defaults_enable_update_check_and_roundtrip() -> Result<()> {
+        let legacy: Config = serde_json::from_str(
+            r#"{"target":"room-1","auto_connect":true,"reconnect":true,"buffer_ms":80}"#,
+        )?;
+        assert!(legacy.update_check);
+        assert_eq!(legacy.last_notified_version, None);
+
+        let mut updated = legacy;
+        updated.update_check = false;
+        updated.last_notified_version = Some("0.2.1".into());
+        let roundtrip: Config = serde_json::from_slice(&serde_json::to_vec(&updated)?)?;
+        assert!(!roundtrip.update_check);
+        assert_eq!(roundtrip.last_notified_version.as_deref(), Some("0.2.1"));
         Ok(())
     }
 

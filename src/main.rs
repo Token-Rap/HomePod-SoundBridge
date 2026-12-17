@@ -10,6 +10,7 @@ mod pairing;
 mod state;
 mod stream;
 mod tray;
+mod update;
 mod window;
 
 use std::io::{self, IsTerminal, Write};
@@ -36,6 +37,7 @@ const HELP: &str = "SoundBridge\n\
   (no arguments)                  Open the main window\n\
   tray                            Start in the notification area without a window\n\
   ctl --help                     Control an already-running SoundBridge tray instance\n\
+  check-update                   Check GitHub Releases for a newer SoundBridge version\n\
   discover                       Print discovered AirPlay receivers\n\
   inspect <receiver>             Read receiver status without opening audio\n\
   capture-check                  Check WASAPI loopback for three seconds\n\
@@ -131,6 +133,27 @@ fn entry(arguments: &mut Vec<std::ffi::OsString>) -> Result<()> {
         }
         ["--version"] => {
             println!("SoundBridge {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        ["check-update"] => {
+            let current = update::SemVer::current();
+            match update::fetch_latest_release(&current)? {
+                update::CheckOutcome::UpdateAvailable(release) => {
+                    println!("Update available: {} (current v{})", release.tag, current);
+                    println!("Release page: {}", release.html_url);
+                    if release.assets.is_some() {
+                        println!("Verified Windows x64 ZIP and SHA-256 checksum assets available.");
+                    }
+                }
+                update::CheckOutcome::UpToDate { latest, .. } => match latest {
+                    Some(version) => {
+                        println!("SoundBridge v{current} is up to date (latest v{version}).");
+                    }
+                    None => {
+                        println!("SoundBridge v{current} is up to date.");
+                    }
+                },
+            }
             return Ok(());
         }
         ["discover"] => {

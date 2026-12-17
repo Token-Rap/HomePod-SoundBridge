@@ -1,12 +1,12 @@
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -18,20 +18,29 @@ use tray_icon::{
     Icon, TrayIconBuilder,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
+use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::UI::Shell::{
+    NIF_INFO, NIIF_INFO, NIIF_RESPECT_QUIET_TIME, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW,
+    ShellExecuteW,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PM_REMOVE, PeekMessageW,
-    SetProcessDPIAware, TranslateMessage, WM_QUIT,
+    SW_SHOWNORMAL, SetProcessDPIAware, TranslateMessage, WM_QUIT,
 };
+use windows_sys::w;
 
 use crate::control::{Request, Server};
 use crate::diagnostics::{self, Phase, Trace};
 use crate::discovery::{self, Device};
 use crate::state::{self, BufferMode, Config, Log, State};
 use crate::stream::{self, Authorization, Busy, Source, StreamEvent};
+use crate::update::{
+    self, CheckOutcome, ReleaseInfo, SemVer, UpdatePhase, UpdateTracker, VerifiedDownload,
+};
 use crate::window::{
-    Action, DeviceRow, MainWindow, StatusTone, UiLocale, ViewState, brand_icon_rgba,
+    Action, DeviceRow, MainWindow, StatusTone, UiLocale, UpdateBanner, ViewState, brand_icon_rgba,
 };
 
 #[cfg(test)]
@@ -39,6 +48,36 @@ use crate::window::{
 mod tests;
 
 type Scan = Arc<dyn Fn() -> Result<Vec<Device>> + Send + Sync>;
+type UpdateChecker = Arc<dyn Fn(&SemVer) -> Result<CheckOutcome> + Send + Sync>;
+type UpdateDownloader = Arc<dyn Fn(&Path, &ReleaseInfo) -> Result<VerifiedDownload> + Send + Sync>;
+type UpdateNotifier = Arc<dyn Fn(HWND, u32, &str, &str) + Send + Sync>;
+type UrlOpener = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+type FolderOpener = Arc<dyn Fn(&Path) -> Result<()> + Send + Sync>;
+
+static TRAY_ICON_SEQ: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Clone)]
+struct UpdateHooks {
+    check: UpdateChecker,
+    download: UpdateDownloader,
+    notify: UpdateNotifier,
+    open_url: UrlOpener,
+    open_folder: FolderOpener,
+}
+
+impl UpdateHooks {
+    fn live() -> Self {
+        Self {
+            check: Arc::new(update::fetch_latest_release),
+            download: Arc::new(update::download_verified_release),
+            notify: Arc::new(|hwnd, icon_id, title, body| {
+                let _ = show_tray_balloon(hwnd, icon_id, title, body);
+            }),
+            open_url: Arc::new(open_release_url),
+            open_folder: Arc::new(open_downloaded_update),
+        }
+    }
+}
 
 enum Connection {
     Disconnected,
@@ -426,6 +465,7 @@ pub fn run(state: &State, config: Config, show_window: bool) -> Result<()> {
         config,
         show_window,
         Arc::new(|| discovery::scan(crate::SCAN_TIME)),
+        UpdateHooks::live(),
         UiLocale::from_env(),
         #[cfg(test)]
         None,
@@ -437,6 +477,7 @@ fn run_with_scan(
     mut config: Config,
     show_window: bool,
     scan: Scan,
+    update_hooks: UpdateHooks,
     locale: UiLocale,
     #[cfg(test)] menu_commands: Option<mpsc::Sender<tests::MenuCommands>>,
 ) -> Result<()> {
@@ -459,6 +500,13 @@ fn run_with_scan(
         config.reconnect,
         None,
     );
+    let auto_update = CheckMenuItem::new(
+        locale.pick("自动检查更新", "Auto-check for updates"),
+        true,
+        config.update_check,
+        None,
+    );
+    let check_update = MenuItem::new(locale.pick("检查更新", "Check for Updates"), true, None);
     let logs = MenuItem::new(locale.pick("打开日志目录", "Open Logs Folder"), true, None);
     let mark = MenuItem::new(
         locale.pick("标记刚才的断音", "Mark Recent Dropout"),
@@ -491,6 +539,9 @@ fn run_with_scan(
         &PredefinedMenuItem::separator(),
         &auto,
         &retry,
+        &auto_update,
+        &PredefinedMenuItem::separator(),
+        &check_update,
         &PredefinedMenuItem::separator(),
         &mark,
         &report,
@@ -503,16 +554,18 @@ fn run_with_scan(
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
 
         let popup = menu.hpopupmenu() as _;
-        // Mark, report, logs and quit are appended in that order.
+        // check_update, separator, mark, report, logs and quit are appended at the end.
         let count = unsafe { GetMenuItemCount(popup) };
         unsafe {
             [
+                GetMenuItemID(popup, count - 6),
                 GetMenuItemID(popup, count - 4),
                 GetMenuItemID(popup, count - 3),
                 GetMenuItemID(popup, count - 1),
             ]
         }
     };
+    let tray_icon_id = TRAY_ICON_SEQ.fetch_add(1, Ordering::Relaxed);
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_icon(icon()?)
@@ -524,9 +577,10 @@ fn run_with_scan(
         ensure!(!menu_ids.contains(&u32::MAX), "lookup test tray commands");
         command.send(tests::MenuCommands {
             tray: tray.window_handle() as usize,
-            mark: menu_ids[0],
-            report: menu_ids[1],
-            quit: menu_ids[2],
+            check_update: menu_ids[0],
+            mark: menu_ids[1],
+            report: menu_ids[2],
+            quit: menu_ids[3],
         })?;
     }
     let control = Server::start(&state.root)?;
@@ -557,6 +611,14 @@ fn run_with_scan(
     let mut control_mark: Option<(mpsc::Sender<Result<Value>>, u64)> = None;
     let mut control_report: Option<mpsc::Sender<Result<Value>>> = None;
     let mut discovery_result = "pending";
+    let mut update_tracker = UpdateTracker::new(
+        SemVer::current(),
+        config.update_check,
+        config.last_notified_version.clone(),
+        Instant::now(),
+    );
+    let mut update_check_rx: Option<mpsc::Receiver<Result<CheckOutcome>>> = None;
+    let mut update_download_rx: Option<mpsc::Receiver<Result<VerifiedDownload>>> = None;
     refresh(scan.clone(), updates.clone())?;
     if show_window {
         window.show();
@@ -728,6 +790,39 @@ fn run_with_scan(
                                 }
                             }
                         }
+                        Action::UpdatePrimary => {
+                            if let Some(zip_path) = update_tracker.downloaded_path() {
+                                if let Err(error) = (update_hooks.open_folder)(zip_path) {
+                                    state
+                                        .log
+                                        .write(format!("open downloaded update folder: {error:#}"));
+                                }
+                            } else if update_download_rx.is_none()
+                                && let Some(release) = update_tracker.begin_download()
+                            {
+                                match start_update_download(
+                                    update_hooks.download.clone(),
+                                    state.root.clone(),
+                                    release,
+                                ) {
+                                    Ok(rx) => update_download_rx = Some(rx),
+                                    Err(error) => {
+                                        update_tracker.apply_download_result(Err(error));
+                                    }
+                                }
+                                dirty = true;
+                            }
+                        }
+                        Action::UpdateSecondary => {
+                            if let Some(release) = update_tracker.available_release() {
+                                if let Err(error) = (update_hooks.open_url)(&release.html_url) {
+                                    state.log.write(format!("open release page: {error:#}"));
+                                }
+                            } else {
+                                update_tracker.dismiss_notice();
+                                dirty = true;
+                            }
+                        }
                     }
                 } else if !window.handle_keyboard(&message) {
                     unsafe {
@@ -870,6 +965,33 @@ fn run_with_scan(
                         job.worker.thread().unpark();
                     }
                     dirty = true;
+                } else if event.id == *auto_update.id() {
+                    config.update_check = auto_update.is_checked();
+                    state.save_config(&config)?;
+                    update_tracker.set_enabled(config.update_check, Instant::now());
+                    dirty = true;
+                } else if event.id == *check_update.id() {
+                    if update_tracker.available_release().is_some() {
+                        window.show();
+                    } else if update_check_rx.is_none()
+                        && update_download_rx.is_none()
+                        && update_tracker.begin_check(true, Instant::now())
+                    {
+                        match start_update_check(
+                            update_hooks.check.clone(),
+                            update_tracker.current().clone(),
+                        ) {
+                            Ok(rx) => update_check_rx = Some(rx),
+                            Err(error) => {
+                                update_tracker.apply_check_result(
+                                    Err(error),
+                                    diagnostics::utc_ms(),
+                                    Instant::now(),
+                                );
+                            }
+                        }
+                        dirty = true;
+                    }
                 } else if event.id == *mark.id() && mark_result.is_none() {
                     match state.trace.mark(diagnostics::utc_ms()) {
                         Ok(result) => {
@@ -986,6 +1108,108 @@ fn run_with_scan(
                 }
                 dirty = true;
             }
+            if update_check_rx.is_none()
+                && update_download_rx.is_none()
+                && update_tracker.should_auto_check(Instant::now())
+                && update_tracker.begin_check(false, Instant::now())
+            {
+                match start_update_check(
+                    update_hooks.check.clone(),
+                    update_tracker.current().clone(),
+                ) {
+                    Ok(rx) => update_check_rx = Some(rx),
+                    Err(error) => {
+                        state
+                            .log
+                            .write(format!("start background update check: {error:#}"));
+                        update_tracker.apply_check_result(
+                            Err(error),
+                            diagnostics::utc_ms(),
+                            Instant::now(),
+                        );
+                    }
+                }
+                dirty = true;
+            }
+            if let Some(result) = poll_worker(&mut update_check_rx, "update check worker exited") {
+                match &result {
+                    Ok(CheckOutcome::UpdateAvailable(release)) => {
+                        state.log.write(format!(
+                            "update check found {} (current v{}, verified_assets={})",
+                            release.tag,
+                            update_tracker.current(),
+                            release.assets.is_some()
+                        ));
+                    }
+                    Ok(CheckOutcome::UpToDate { latest, .. }) => {
+                        state.log.write(format!(
+                            "update check up to date (current v{}, latest={})",
+                            update_tracker.current(),
+                            latest
+                                .as_ref()
+                                .map(ToString::to_string)
+                                .unwrap_or_else(|| "none".into())
+                        ));
+                    }
+                    Err(error) => {
+                        state.log.write(format!("update check failed: {error:#}"));
+                    }
+                }
+                let reaction = update_tracker.apply_check_result(
+                    result,
+                    diagnostics::utc_ms(),
+                    Instant::now(),
+                );
+                if let Some(version) = reaction.persist_notified_version {
+                    config.last_notified_version = Some(version);
+                    if let Err(error) = state.save_config(&config) {
+                        state
+                            .log
+                            .write(format!("persist last_notified_version: {error:#}"));
+                    }
+                }
+                if let Some(release) = reaction.notify_balloon {
+                    let (title, body) =
+                        update_balloon_copy(&release, update_tracker.current(), locale);
+                    (update_hooks.notify)(
+                        tray.window_handle() as HWND,
+                        tray_icon_id,
+                        &title,
+                        &body,
+                    );
+                }
+                dirty = true;
+            }
+            if let Some(result) =
+                poll_worker(&mut update_download_rx, "update download worker exited")
+            {
+                let verified_path = match &result {
+                    Ok(download) => {
+                        state.log.write(format!(
+                            "update v{} downloaded and SHA-256 verified ({}) at {}",
+                            download.version,
+                            download.sha256,
+                            download.zip_path.display()
+                        ));
+                        Some(download.zip_path.clone())
+                    }
+                    Err(error) => {
+                        state
+                            .log
+                            .write(format!("update download/verification failed: {error:#}"));
+                        None
+                    }
+                };
+                update_tracker.apply_download_result(result);
+                if let Some(path) = verified_path
+                    && let Err(error) = (update_hooks.open_folder)(&path)
+                {
+                    state
+                        .log
+                        .write(format!("open verified update folder: {error:#}"));
+                }
+                dirty = true;
+            }
             if disconnect_requested {
                 auto_pending = false;
                 pending = None;
@@ -1027,9 +1251,11 @@ fn run_with_scan(
                             "buffer": { "mode": config.buffer_mode, "manual_ms": config.buffer_ms },
                             "auto_connect": config.auto_connect,
                             "reconnect": config.reconnect,
+                            "update_check": config.update_check,
                             "window_visible": window.visible(),
                             "discovery": { "scanning": scanning, "last_result": discovery_result },
                             "diagnostics_enabled": state.trace.enabled(),
+                            "update": update_tracker.snapshot(),
                         }),
                         Request::Devices => json!({
                             "scanning": scanning,
@@ -1157,6 +1383,31 @@ fn run_with_scan(
                             }
                             json!({ "auto_connect": config.auto_connect })
                         }
+                        Request::CheckUpdate => {
+                            if update_check_rx.is_none()
+                                && update_download_rx.is_none()
+                                && update_tracker.begin_check(true, Instant::now())
+                            {
+                                update_check_rx = Some(start_update_check(
+                                    update_hooks.check.clone(),
+                                    update_tracker.current().clone(),
+                                )?);
+                                dirty = true;
+                            }
+                            update_tracker.snapshot()
+                        }
+                        Request::UpdateCheck { enabled } => {
+                            if config.update_check != *enabled {
+                                let mut updated = config.clone();
+                                updated.update_check = *enabled;
+                                state.save_config(&updated)?;
+                                config = updated;
+                                auto_update.set_checked(*enabled);
+                                update_tracker.set_enabled(*enabled, Instant::now());
+                                dirty = true;
+                            }
+                            json!({ "update_check": config.update_check })
+                        }
                         Request::Show | Request::Hide => {
                             if matches!(call.request, Request::Show) {
                                 window.show();
@@ -1257,6 +1508,15 @@ fn run_with_scan(
                     .collect();
                 let buffer_summary = connection.buffer_summary(&config, locale);
                 let header_pill = connection.header_pill(locale);
+                let banner_copy = update_banner_copy(&update_tracker, locale);
+                let update_banner = banner_copy.as_ref().map(|copy| UpdateBanner {
+                    title: &copy.title,
+                    detail: &copy.detail,
+                    primary_label: copy.primary_label.as_deref(),
+                    primary_enabled: copy.primary_enabled,
+                    secondary_label: &copy.secondary_label,
+                    is_error: copy.is_error,
+                });
                 window.render(&ViewState {
                     target,
                     status: label,
@@ -1273,7 +1533,12 @@ fn run_with_scan(
                     mark_busy: mark_result.is_some(),
                     report_busy: report_result.is_some(),
                     diag_note: &diag_note,
+                    update_banner,
                 });
+                let (menu_update_label, menu_update_enabled) =
+                    update_menu_state(&update_tracker, locale);
+                check_update.set_text(menu_update_label.replace('&', "&&"));
+                check_update.set_enabled(menu_update_enabled);
                 disconnect.set_enabled(can_disconnect);
                 let summary = match &connection {
                     Connection::Connected {
@@ -1364,6 +1629,329 @@ fn open_logs(state: &State) -> Result<()> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()?;
     Ok(())
+}
+
+fn open_release_url(url: &str) -> Result<()> {
+    ensure!(
+        update::is_trusted_release_page_url(url),
+        "refusing to open untrusted release URL"
+    );
+    let wide_url: Vec<u16> = url.encode_utf16().chain([0]).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            w!("open"),
+            wide_url.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    ensure!(
+        (result as usize) > 32,
+        "Windows could not open the release URL"
+    );
+    Ok(())
+}
+
+fn open_downloaded_update(zip_path: &Path) -> Result<()> {
+    ensure!(
+        zip_path.is_file(),
+        "verified update package was not found on disk"
+    );
+    let abs = std::path::absolute(zip_path)?;
+    Command::new(windows_program(GetWindowsDirectoryW, "explorer.exe")?)
+        .arg(format!("/select,{}", abs.display()))
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    Ok(())
+}
+
+fn show_tray_balloon(hwnd: HWND, icon_id: u32, title: &str, body: &str) -> bool {
+    let mut nid = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: icon_id,
+        uFlags: NIF_INFO,
+        dwInfoFlags: NIIF_INFO | NIIF_RESPECT_QUIET_TIME,
+        ..Default::default()
+    };
+    update::copy_wide_truncated(&mut nid.szInfoTitle, title);
+    update::copy_wide_truncated(&mut nid.szInfo, body);
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
+        return true;
+    }
+    for candidate in 1..=icon_id.saturating_add(8) {
+        if candidate == icon_id {
+            continue;
+        }
+        nid.uID = candidate;
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn start_update_check(
+    checker: UpdateChecker,
+    current: SemVer,
+) -> Result<mpsc::Receiver<Result<CheckOutcome>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("soundbridge-update-check".into())
+        .spawn(move || {
+            let _ = tx.send(checker(&current));
+        })?;
+    Ok(rx)
+}
+
+fn start_update_download(
+    downloader: UpdateDownloader,
+    root: PathBuf,
+    release: ReleaseInfo,
+) -> Result<mpsc::Receiver<Result<VerifiedDownload>>> {
+    let (tx, rx) = mpsc::channel();
+    thread::Builder::new()
+        .name("soundbridge-update-download".into())
+        .spawn(move || {
+            let _ = tx.send(downloader(&root, &release));
+        })?;
+    Ok(rx)
+}
+
+fn poll_worker<T>(
+    pending: &mut Option<mpsc::Receiver<Result<T>>>,
+    disconnected_message: &str,
+) -> Option<Result<T>> {
+    let result = match pending.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(mpsc::TryRecvError::Empty) => return None,
+        Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("{disconnected_message}")),
+    };
+    pending.take();
+    Some(result)
+}
+
+struct BannerCopy {
+    title: String,
+    detail: String,
+    primary_label: Option<String>,
+    primary_enabled: bool,
+    secondary_label: String,
+    is_error: bool,
+}
+
+fn update_banner_copy(tracker: &UpdateTracker, locale: UiLocale) -> Option<BannerCopy> {
+    let current = tracker.current();
+    match tracker.phase() {
+        UpdatePhase::Idle => None,
+        UpdatePhase::Checking { previous: None } => None,
+        UpdatePhase::Checking {
+            previous: Some(release),
+        }
+        | UpdatePhase::Available(release) => Some(BannerCopy {
+            title: if locale.is_english() {
+                format!("Update Available · {}", release.tag)
+            } else {
+                format!("发现新版本 · {}", release.tag)
+            },
+            detail: if release.assets.is_some() {
+                if locale.is_english() {
+                    format!("Current v{current} · SHA-256 verified download ready")
+                } else {
+                    format!("当前 v{current} · 支持 SHA-256 校验安全下载")
+                }
+            } else if locale.is_english() {
+                format!("Current v{current} · Download from GitHub Releases")
+            } else {
+                format!("当前 v{current} · 请前往 GitHub 发布页下载")
+            },
+            primary_label: release
+                .assets
+                .as_ref()
+                .map(|_| locale.pick("下载并更新", "Download Update").to_string()),
+            primary_enabled: !tracker.is_checking(),
+            secondary_label: locale.pick("查看发布页", "Open Release").to_string(),
+            is_error: false,
+        }),
+        UpdatePhase::Downloading(release) => Some(BannerCopy {
+            title: if locale.is_english() {
+                format!("Downloading {}…", release.tag)
+            } else {
+                format!("正在下载 {}…", release.tag)
+            },
+            detail: locale
+                .pick(
+                    "正在校验 SHA-256 摘要，不会中断音频…",
+                    "Verifying SHA-256 checksum without interrupting audio…",
+                )
+                .to_string(),
+            primary_label: Some(locale.pick("正在下载…", "Downloading…").to_string()),
+            primary_enabled: false,
+            secondary_label: locale.pick("查看发布页", "Open Release").to_string(),
+            is_error: false,
+        }),
+        UpdatePhase::Downloaded { release, .. } => Some(BannerCopy {
+            title: if locale.is_english() {
+                format!("{} Verified & Ready", release.tag)
+            } else {
+                format!("{} 已校验就绪", release.tag)
+            },
+            detail: locale
+                .pick(
+                    "SHA-256 校验通过 · 退出后解压覆盖即可更新",
+                    "SHA-256 verified · Quit app and extract ZIP to update",
+                )
+                .to_string(),
+            primary_label: Some(locale.pick("打开目录", "Open Folder").to_string()),
+            primary_enabled: true,
+            secondary_label: locale.pick("查看发布页", "Open Release").to_string(),
+            is_error: false,
+        }),
+        UpdatePhase::UpToDate {
+            show_notice: true, ..
+        } => Some(BannerCopy {
+            title: locale
+                .pick("当前已是最新版本", "HomePod SoundBridge is up to date")
+                .to_string(),
+            detail: if locale.is_english() {
+                format!("Running v{current} · No newer GitHub release found")
+            } else {
+                format!("当前版本 v{current} · 暂无更新的 GitHub 发布版本")
+            },
+            primary_label: None,
+            primary_enabled: false,
+            secondary_label: locale.pick("关闭", "Dismiss").to_string(),
+            is_error: false,
+        }),
+        UpdatePhase::UpToDate {
+            show_notice: false, ..
+        } => None,
+        UpdatePhase::Error {
+            release: Some(release),
+            ..
+        } => Some(BannerCopy {
+            title: if locale.is_english() {
+                format!("Update Download Failed · {}", release.tag)
+            } else {
+                format!("更新下载或校验失败 · {}", release.tag)
+            },
+            detail: locale
+                .pick(
+                    "SHA-256 校验或下载未完成，可重试或打开 GitHub 发布页",
+                    "Download or SHA-256 check failed · Retry or open GitHub Release",
+                )
+                .to_string(),
+            primary_label: release
+                .assets
+                .as_ref()
+                .map(|_| locale.pick("重试下载", "Retry Download").to_string()),
+            primary_enabled: true,
+            secondary_label: locale.pick("查看发布页", "Open Release").to_string(),
+            is_error: true,
+        }),
+        UpdatePhase::Error {
+            release: None,
+            show_notice: true,
+            ..
+        } => Some(BannerCopy {
+            title: locale
+                .pick("检查更新失败", "Update Check Failed")
+                .to_string(),
+            detail: locale
+                .pick(
+                    "无法连接 GitHub Releases，请检查网络或查看日志",
+                    "Could not reach GitHub Releases · Check network or logs",
+                )
+                .to_string(),
+            primary_label: None,
+            primary_enabled: false,
+            secondary_label: locale.pick("关闭", "Dismiss").to_string(),
+            is_error: true,
+        }),
+        UpdatePhase::Error {
+            release: None,
+            show_notice: false,
+            ..
+        } => None,
+    }
+}
+
+fn update_menu_state(tracker: &UpdateTracker, locale: UiLocale) -> (String, bool) {
+    match tracker.phase() {
+        UpdatePhase::Checking { .. } => (
+            locale
+                .pick("正在检查更新…", "Checking for Updates…")
+                .to_string(),
+            false,
+        ),
+        UpdatePhase::Downloading(release) => (
+            if locale.is_english() {
+                format!("Downloading {}…", release.tag)
+            } else {
+                format!("正在下载 {}…", release.tag)
+            },
+            false,
+        ),
+        UpdatePhase::Available(release) => (
+            if locale.is_english() {
+                format!("Update Available {}", release.tag)
+            } else {
+                format!("发现新版本 {}", release.tag)
+            },
+            true,
+        ),
+        UpdatePhase::Downloaded { release, .. } => (
+            if locale.is_english() {
+                format!("Update Ready {}", release.tag)
+            } else {
+                format!("更新已就绪 {}", release.tag)
+            },
+            true,
+        ),
+        UpdatePhase::Error {
+            release: Some(release),
+            ..
+        } => (
+            if locale.is_english() {
+                format!("Update Available {}", release.tag)
+            } else {
+                format!("发现新版本 {}", release.tag)
+            },
+            true,
+        ),
+        UpdatePhase::Idle
+        | UpdatePhase::UpToDate { .. }
+        | UpdatePhase::Error { release: None, .. } => (
+            locale.pick("检查更新", "Check for Updates").to_string(),
+            true,
+        ),
+    }
+}
+
+fn update_balloon_copy(
+    release: &ReleaseInfo,
+    current: &SemVer,
+    locale: UiLocale,
+) -> (String, String) {
+    if locale.is_english() {
+        (
+            format!("HomePod SoundBridge {} Available", release.tag),
+            format!(
+                "New release {} is available (current v{}). Open HomePod SoundBridge to download or view release notes.",
+                release.tag, current
+            ),
+        )
+    } else {
+        (
+            format!("HomePod SoundBridge 发现新版本 {}", release.tag),
+            format!(
+                "新版本 {} 现已发布（当前 v{}）。打开主窗口或托盘菜单可安全下载更新或查看发布页。",
+                release.tag, current
+            ),
+        )
+    }
 }
 
 fn diagnostic_result(
