@@ -253,7 +253,7 @@ fn setup_mock(listener: TcpListener) -> Result<MockSession> {
 
 fn await_teardown(channel: &mut Channel) -> Result<Instant> {
     let mut message = channel.mock_receive()?;
-    while message.mock_method() == "POST" {
+    while matches!(message.mock_method(), "POST" | "FLUSH") {
         channel.mock_reply(&message, &[])?;
         message = channel.mock_receive()?;
     }
@@ -415,7 +415,7 @@ fn dropout_metrics_separate_capture_schedule_resends_and_disconnect() -> Result<
     })?;
     assert!(outcome.is_err());
     server.join().unwrap()?;
-    trace.flush();
+    let _ = trace.flush();
     let (records, malformed) = read_records(&root)?;
     assert_eq!(malformed, 0);
     assert!(records.iter().any(|record| matches!(
@@ -564,7 +564,7 @@ fn dropout_diagnostics_continuous_overhead() -> Result<()> {
             stop.store(true, Ordering::Relaxed);
             result
         });
-        trace.flush();
+        let _ = trace.flush();
         receiver.join().unwrap()?;
         let outcome = outcome?;
         let cpu = cpu_time()? - cpu;

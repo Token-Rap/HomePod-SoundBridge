@@ -224,7 +224,10 @@ fn entry(arguments: &mut Vec<std::ffi::OsString>) -> Result<()> {
     };
     state.log.install_panic_hook();
     let result = run_command(&state, &args);
-    let cleanup = state.finish(&result);
+    let cleanup_complete = !result
+        .as_ref()
+        .is_err_and(|error| error.is::<tray::TeardownIncomplete>());
+    let cleanup = state.finish_with_cleanup(&result, cleanup_complete);
     match (result, cleanup) {
         (Err(error), Err(cleanup)) => Err(error.context(format!(
             "exit diagnostics or marker cleanup failed: {cleanup:#}"

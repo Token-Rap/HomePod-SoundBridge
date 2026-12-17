@@ -177,9 +177,34 @@ impl Call {
     }
 }
 
+struct StopEvent(OwnedHandle);
+
+// SAFETY: Windows event handles are thread-safe kernel objects that can be signaled from any thread.
+unsafe impl Send for StopEvent {}
+unsafe impl Sync for StopEvent {}
+
+impl StopEvent {
+    fn new() -> Result<Self> {
+        let handle = owned(unsafe { CreateEventW(null(), 1, 0, null()) })
+            .context("create SoundBridge control stop event")?;
+        Ok(Self(handle))
+    }
+
+    fn signal(&self) {
+        unsafe {
+            SetEvent(self.0.as_raw_handle());
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+}
+
 pub struct Server {
     pub calls: mpsc::Receiver<Call>,
     stopping: Arc<AtomicBool>,
+    stop_event: Arc<StopEvent>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -189,28 +214,41 @@ impl Server {
         let pipe = endpoint.listen()?;
         let (send, calls) = mpsc::sync_channel(1);
         let stopping = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(StopEvent::new()?);
         let stop = stopping.clone();
+        let worker_stop_event = stop_event.clone();
         let worker = thread::Builder::new()
             .name("soundbridge-control".into())
             .spawn(move || {
                 let handle = pipe.as_raw_handle();
+                let cancel_handle = Some(worker_stop_event.raw());
                 while !stop.load(Ordering::Relaxed) {
-                    // A short pending accept lets shutdown join the listener even when idle.
-                    let accepted = overlapped(handle, Duration::from_millis(200), |operation| {
-                        if unsafe { ConnectNamedPipe(handle, operation) } != 0 {
-                            Ok(true)
-                        } else {
-                            let error = io::Error::last_os_error();
-                            if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
-                                Ok(false)
+                    // Wait on both the pipe accept event and the shutdown event so exit wakes immediately.
+                    let accepted = overlapped(
+                        handle,
+                        Duration::from_millis(200),
+                        cancel_handle,
+                        |operation| {
+                            if unsafe { ConnectNamedPipe(handle, operation) } != 0 {
+                                Ok(true)
                             } else {
-                                Err(error)
+                                let error = io::Error::last_os_error();
+                                if error.raw_os_error() == Some(ERROR_PIPE_CONNECTED as i32) {
+                                    Ok(false)
+                                } else {
+                                    Err(error)
+                                }
                             }
-                        }
-                    });
+                        },
+                    );
                     match accepted {
                         Ok(_) => {
-                            let served = serve(handle, endpoint.session, &send);
+                            if stop.load(Ordering::Relaxed) {
+                                unsafe { DisconnectNamedPipe(handle) };
+                                break;
+                            }
+                            let served =
+                                serve(handle, endpoint.session, &send, &stop, cancel_handle);
                             #[cfg(test)]
                             if let Err(error) = &served {
                                 eprintln!("control pipe test transaction: {error:#}");
@@ -218,10 +256,16 @@ impl Server {
                             let _ = served;
                             unsafe { DisconnectNamedPipe(handle) };
                         }
-                        Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+                        Err(error)
+                            if matches!(
+                                error.kind(),
+                                io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                            ) => {}
                         Err(_) => {
                             unsafe { DisconnectNamedPipe(handle) };
-                            thread::sleep(Duration::from_millis(20));
+                            if !stop.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(20));
+                            }
                         }
                     }
                 }
@@ -229,23 +273,49 @@ impl Server {
         Ok(Self {
             calls,
             stopping,
+            stop_event,
             worker: Some(worker),
         })
+    }
+
+    pub fn request_stop(&self) {
+        self.stopping.store(true, Ordering::Relaxed);
+        self.stop_event.signal();
+    }
+
+    pub fn stop_bounded(&mut self, timeout: Duration) -> bool {
+        self.request_stop();
+        // Release queued calls before joining a listener that may be waiting for the UI.
+        drop(std::mem::replace(&mut self.calls, mpsc::channel().1));
+        let Some(worker) = self.worker.take() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        while !worker.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if worker.is_finished() {
+            let _ = worker.join();
+            true
+        } else {
+            false
+        }
     }
 }
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.stopping.store(true, Ordering::Relaxed);
-        // Release queued calls before joining a listener that may be waiting for the UI.
-        drop(std::mem::replace(&mut self.calls, mpsc::channel().1));
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
+        let _ = self.stop_bounded(Duration::from_millis(1_500));
     }
 }
 
-fn serve(pipe: HANDLE, session: u32, send: &mpsc::SyncSender<Call>) -> Result<()> {
+fn serve(
+    pipe: HANDLE,
+    session: u32,
+    send: &mpsc::SyncSender<Call>,
+    stop: &AtomicBool,
+    cancel_event: Option<HANDLE>,
+) -> Result<()> {
     let mut peer_session = 0;
     check(unsafe { GetNamedPipeClientSessionId(pipe, &mut peer_session) })
         .context("query client session")?;
@@ -254,8 +324,8 @@ fn serve(pipe: HANDLE, session: u32, send: &mpsc::SyncSender<Call>) -> Result<()
         "client belongs to a different Windows session"
     );
     let reply = Reply::new((|| {
-        let message: Message = serde_json::from_slice(&read(pipe, MAX_REQUEST, IO_TIMEOUT)?)
-            .context("invalid control message")?;
+        let bytes = read_cancellable(pipe, MAX_REQUEST, IO_TIMEOUT, cancel_event)?;
+        let message: Message = serde_json::from_slice(&bytes).context("invalid control message")?;
         ensure!(
             message.protocol == VERSION,
             "unsupported SoundBridge control protocol"
@@ -269,20 +339,45 @@ fn serve(pipe: HANDLE, session: u32, send: &mpsc::SyncSender<Call>) -> Result<()
             deadline,
         })
         .map_err(|_| anyhow::anyhow!("tray is busy or exiting"))?;
-        response
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("tray did not confirm the request; check status before retrying")?
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                bail!("tray is exiting");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                bail!("tray did not confirm the request; check status before retrying");
+            }
+            match response.recv_timeout(remaining.min(Duration::from_millis(50))) {
+                Ok(result) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    bail!("tray did not confirm the request; check status before retrying");
+                }
+            }
+        }
     })());
+    if stop.load(Ordering::Relaxed) {
+        // Still attempt a quick reply for Quit requests if the client is listening, bounded tightly.
+        let mut bytes = serde_json::to_vec(&reply)?;
+        if bytes.len() > MAX_REPLY {
+            bytes = serde_json::to_vec(&Reply::new(Err(anyhow::anyhow!(
+                "control reply exceeds size limit"
+            ))))?;
+        }
+        let _ = write_cancellable(pipe, &bytes, Duration::from_millis(250), None);
+        let _ = read_cancellable(pipe, 1, Duration::from_millis(250), None);
+        return Ok(());
+    }
     let mut bytes = serde_json::to_vec(&reply)?;
     if bytes.len() > MAX_REPLY {
         bytes = serde_json::to_vec(&Reply::new(Err(anyhow::anyhow!(
             "control reply exceeds size limit"
         ))))?;
     }
-    write(pipe, &bytes, IO_TIMEOUT)?;
+    write_cancellable(pipe, &bytes, IO_TIMEOUT, cancel_event)?;
     // DisconnectNamedPipe discards unread data. Wait briefly for the client to read the reply.
     ensure!(
-        read(pipe, 1, IO_TIMEOUT)? == [1],
+        read_cancellable(pipe, 1, IO_TIMEOUT, cancel_event)? == [1],
         "invalid control acknowledgement"
     );
     Ok(())
@@ -557,6 +652,7 @@ fn check(result: i32) -> io::Result<bool> {
 fn overlapped(
     pipe: HANDLE,
     timeout: Duration,
+    cancel_event: Option<HANDLE>,
     start: impl FnOnce(*mut OVERLAPPED) -> io::Result<bool>,
 ) -> io::Result<u32> {
     let event = owned(unsafe { CreateEventW(null(), 1, 0, null()) })?;
@@ -570,10 +666,21 @@ fn overlapped(
         Ok(true) => {}
         Err(error) if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) => return Err(error),
         Err(_) => {
-            let wait =
-                unsafe { WaitForSingleObject(event.as_raw_handle(), timeout.as_millis() as u32) };
+            let wait = if let Some(cancel) = cancel_event {
+                let handles = [event.as_raw_handle(), cancel];
+                unsafe {
+                    WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout.as_millis() as u32)
+                }
+            } else {
+                unsafe { WaitForSingleObject(event.as_raw_handle(), timeout.as_millis() as u32) }
+            };
             if wait != WAIT_OBJECT_0 {
-                let error = if wait == WAIT_TIMEOUT {
+                let error = if wait == WAIT_OBJECT_0 + 1 {
+                    io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "SoundBridge pipe I/O cancelled for shutdown",
+                    )
+                } else if wait == WAIT_TIMEOUT {
                     io::Error::new(io::ErrorKind::TimedOut, "SoundBridge pipe I/O timed out")
                 } else {
                     io::Error::last_os_error()
@@ -594,8 +701,17 @@ fn overlapped(
 }
 
 fn read(pipe: HANDLE, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
+    read_cancellable(pipe, limit, timeout, None)
+}
+
+fn read_cancellable(
+    pipe: HANDLE,
+    limit: usize,
+    timeout: Duration,
+    cancel_event: Option<HANDLE>,
+) -> Result<Vec<u8>> {
     let mut bytes = vec![0; limit];
-    let count = overlapped(pipe, timeout, |operation| {
+    let count = overlapped(pipe, timeout, cancel_event, |operation| {
         check(unsafe {
             ReadFile(
                 pipe,
@@ -611,7 +727,16 @@ fn read(pipe: HANDLE, limit: usize, timeout: Duration) -> Result<Vec<u8>> {
 }
 
 fn write(pipe: HANDLE, bytes: &[u8], timeout: Duration) -> Result<()> {
-    let count = overlapped(pipe, timeout, |operation| {
+    write_cancellable(pipe, bytes, timeout, None)
+}
+
+fn write_cancellable(
+    pipe: HANDLE,
+    bytes: &[u8],
+    timeout: Duration,
+    cancel_event: Option<HANDLE>,
+) -> Result<()> {
+    let count = overlapped(pipe, timeout, cancel_event, |operation| {
         check(unsafe {
             WriteFile(
                 pipe,
@@ -712,6 +837,32 @@ mod tests {
         ));
         assert!(Request::parse(&["update-check", "maybe"]).is_err());
         assert!(Request::parse(&["check-update", "extra"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn silent_pipe_client_cancels_immediately_on_bounded_shutdown() -> Result<()> {
+        let root =
+            std::env::temp_dir().join(format!("soundbridge-silent-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let mut server = Server::start(&root)?;
+        // Connect a silent client that holds the pipe open and never writes a single byte.
+        let silent_client = Endpoint::for_root(&root)?.connect()?;
+        thread::sleep(Duration::from_millis(40));
+
+        let started = Instant::now();
+        let stopped_cleanly = server.stop_bounded(Duration::from_secs(2));
+        let elapsed = started.elapsed();
+        assert!(
+            stopped_cleanly,
+            "control pipe server failed to cancel silent client cleanly"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "bounded shutdown with silent pipe client took too long: {elapsed:?}"
+        );
+        drop(silent_client);
+        let _ = std::fs::remove_dir_all(&root);
         Ok(())
     }
 }

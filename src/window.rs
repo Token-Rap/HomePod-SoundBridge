@@ -547,6 +547,7 @@ struct WindowContext {
     locale: UiLocale,
     log: Log,
     session_ending: Cell<bool>,
+    on_session_end: RefCell<Option<Box<dyn Fn()>>>,
     fonts: Fonts,
     brushes: Brushes,
     logo_size: u32,
@@ -721,6 +722,7 @@ impl MainWindow {
             locale,
             log,
             session_ending: Cell::new(false),
+            on_session_end: RefCell::new(None),
             fonts: Fonts::new(dpi, locale),
             brushes: Brushes::new(),
             logo_size,
@@ -1156,6 +1158,10 @@ impl MainWindow {
 
     pub fn hide(&self) {
         unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+
+    pub fn set_on_session_end(&self, callback: impl Fn() + 'static) {
+        *self.context.on_session_end.borrow_mut() = Some(Box::new(callback));
     }
 
     pub fn visible(&self) -> bool {
@@ -1907,16 +1913,19 @@ unsafe extern "system" fn window_proc(
         WM_ENDSESSION => {
             if let Some(context) = unsafe { window_context(hwnd) } {
                 let ending = wparam != 0;
-                // Once this callback returns, Windows may end the session before cleanup runs.
+                if ending {
+                    // Signal all workers and post WM_QUIT immediately before any blocking disk sync.
+                    context.session_ending.set(true);
+                    if let Some(callback) = context.on_session_end.borrow().as_ref() {
+                        callback();
+                    }
+                    unsafe { PostQuitMessage(0) };
+                }
                 let _ = context.log.lifecycle(format!(
                     "SESSION {} reason=WM_ENDSESSION flags=0x{:08x}",
                     if ending { "ending" } else { "cancelled" },
                     lparam as u32
                 ));
-                if ending {
-                    context.session_ending.set(true);
-                    unsafe { PostQuitMessage(0) };
-                }
             }
             0
         }

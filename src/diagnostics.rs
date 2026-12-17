@@ -86,14 +86,32 @@ pub struct Window {
     pub duration_ms: u64,
     pub buffer_actual_ms: u32,
     pub buffer_target_ms: u32,
+    #[serde(default)]
+    pub buffer_saturated: bool,
+    #[serde(default)]
+    pub buffer_converge_eta_ms: u32,
     pub rtt_samples: u32,
     pub rtt_min_us: Option<u32>,
     pub rtt_max_us: Option<u32>,
+    #[serde(default)]
+    pub rtt_timeouts: u32,
+    #[serde(default)]
+    pub rtt_probes_missing: bool,
     pub schedule_max_us: u32,
     pub submit_max_us: u32,
+    #[serde(default)]
+    pub post_send_max_us: u32,
+    #[serde(default)]
+    pub lock_max_us: u32,
+    #[serde(default)]
+    pub send_max_us: u32,
+    #[serde(default)]
+    pub log_max_us: u32,
     pub late_packets: u64,
     pub first_late_ms: Option<u64>,
     pub skipped_packets: u64,
+    #[serde(default)]
+    pub reanchor_count: u64,
     pub sent_packets: u64,
     pub udp_unsent_packets: u64,
     pub resend_requests: u64,
@@ -101,6 +119,22 @@ pub struct Window {
     pub resend_sent: u64,
     pub resend_unavailable: u64,
     pub resend_udp_unsent: u64,
+    #[serde(default)]
+    pub resend_duplicates: u64,
+    #[serde(default)]
+    pub resend_stale: u64,
+    #[serde(default)]
+    pub resend_evicted: u64,
+    #[serde(default)]
+    pub resend_future: u64,
+    #[serde(default)]
+    pub resend_deferred: u64,
+    #[serde(default)]
+    pub resend_clipped: u64,
+    #[serde(default)]
+    pub resend_max_age_us: u32,
+    #[serde(default)]
+    pub resend_min_slack_ms: Option<i32>,
     pub first_resend_ms: Option<u64>,
     pub capture_frames: u64,
     pub capture_discontinuities: u64,
@@ -109,6 +143,14 @@ pub struct Window {
     pub queue_dropped_frames: u64,
     pub startup_padding_packets: u64,
     pub padding_packets: u64,
+    #[serde(default)]
+    pub idle_padding_packets: u64,
+    #[serde(default)]
+    pub capture_silent_packets: u64,
+    #[serde(default)]
+    pub capture_wait_errors: u64,
+    #[serde(default)]
+    pub capture_stale_clears: u64,
     pub first_padding_ms: Option<u64>,
     pub silent_capture_packets: u64,
     pub nonzero_capture_packets: u64,
@@ -116,19 +158,72 @@ pub struct Window {
 
 impl Window {
     pub fn rtt(&mut self, ms: f64) {
-        let us = (ms * 1_000.0) as u32;
+        let us = (ms * 1_000.0).clamp(0.0, f64::from(u32::MAX)) as u32;
         self.rtt_samples += 1;
         self.rtt_min_us = Some(self.rtt_min_us.map_or(us, |min| min.min(us)));
         self.rtt_max_us = Some(self.rtt_max_us.map_or(us, |max| max.max(us)));
     }
 
+    pub fn rtt_timeout(&mut self) {
+        self.rtt_timeouts += 1;
+    }
+
+    pub fn record_resend_slack(&mut self, slack_ms: i32) {
+        self.resend_min_slack_ms = Some(
+            self.resend_min_slack_ms
+                .map_or(slack_ms, |min| min.min(slack_ms)),
+        );
+    }
+
     fn anomaly(&self) -> bool {
         self.schedule_max_us >= 40_000
+            || self.submit_max_us >= 40_000
+            || self.post_send_max_us >= 40_000
             || self.skipped_packets != 0
+            || self.reanchor_count != 0
             || self.udp_unsent_packets != 0
             || self.resend_unavailable != 0
             || self.resend_udp_unsent != 0
+            || self.resend_requested_packets >= 8
+            || self.resend_stale != 0
+            || self.capture_wait_errors != 0
             || (self.nonzero_capture_packets != 0 && self.padding_packets >= 12)
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct CompactSummary {
+    pub reason: String,
+    pub windows: u64,
+    pub suppressed_anomalies: u64,
+    pub late_packets: u64,
+    pub skipped_packets: u64,
+    pub reanchor_count: u64,
+    pub resend_requested_packets: u64,
+    pub resend_unavailable: u64,
+    pub resend_stale: u64,
+    pub schedule_max_us: u32,
+    pub submit_max_us: u32,
+}
+
+impl CompactSummary {
+    fn absorb_window(&mut self, window: &Window, suppressed: bool) {
+        self.windows += 1;
+        if suppressed {
+            self.suppressed_anomalies += 1;
+        }
+        self.late_packets += window.late_packets;
+        self.skipped_packets += window.skipped_packets;
+        self.reanchor_count += window.reanchor_count;
+        self.resend_requested_packets += window.resend_requested_packets;
+        self.resend_unavailable += window.resend_unavailable;
+        self.resend_stale += window.resend_stale;
+        self.schedule_max_us = self.schedule_max_us.max(window.schedule_max_us);
+        self.submit_max_us = self.submit_max_us.max(window.submit_max_us);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.windows == 0 && self.suppressed_anomalies == 0
     }
 }
 
@@ -143,12 +238,18 @@ pub enum Detail {
         #[serde(flatten)]
         window: Box<Window>,
     },
+    Summary {
+        #[serde(flatten)]
+        summary: Box<CompactSummary>,
+    },
     Mark,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
     pub version: u8,
+    #[serde(default)]
+    pub product_version: Option<String>,
     pub at_ms: u64,
     pub run: Uuid,
     pub attempt: u64,
@@ -165,7 +266,7 @@ enum Command {
     Record(Record),
     Mark(Record, Reply),
     Report(Reply),
-    Flush(SyncSender<()>),
+    Flush(Reply),
 }
 
 struct Sender {
@@ -211,7 +312,7 @@ impl Trace {
                             let _ = reply.send(report::write_report(&collector.root));
                         }
                         Command::Flush(reply) => {
-                            let _ = reply.send(());
+                            let _ = reply.send(collector.flush(run, missed));
                         }
                     }
                 }
@@ -264,6 +365,7 @@ impl Trace {
     fn at(&self, at_ms: u64, detail: Detail) -> Record {
         Record {
             version: 1,
+            product_version: Some(env!("CARGO_PKG_VERSION").to_string()),
             at_ms,
             run: self.run,
             attempt: self.attempt,
@@ -292,13 +394,32 @@ impl Trace {
         self.request(Command::Report)
     }
 
-    pub fn flush(&self) {
-        if let Some(sender) = &self.sender {
-            let (reply, received) = mpsc::sync_channel(1);
-            if sender.commands.try_send(Command::Flush(reply)).is_ok() {
-                let _ = received.recv_timeout(Duration::from_secs(2));
+    pub fn flush(&self) -> Result<()> {
+        let Some(sender) = &self.sender else {
+            return Ok(());
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (reply, received) = mpsc::sync_channel(1);
+        let mut command = Command::Flush(reply);
+        loop {
+            match sender.commands.try_send(command) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        anyhow::bail!("diagnostic queue remained full during flush");
+                    }
+                    command = returned;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    anyhow::bail!("diagnostic worker exited before flush");
+                }
             }
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        received
+            .recv_timeout(remaining.max(Duration::from_millis(50)))
+            .map_err(|_| anyhow!("diagnostic flush timed out"))?
     }
 }
 
@@ -310,6 +431,10 @@ struct Collector {
     last_auto: Option<Instant>,
     last_mark: Option<Instant>,
     lost: u64,
+    cooldown_summary: CompactSummary,
+    session_summary: CompactSummary,
+    last_attempt: u64,
+    last_mode: Option<Mode>,
 }
 
 impl Collector {
@@ -322,13 +447,88 @@ impl Collector {
             last_auto: None,
             last_mark: None,
             lost: 0,
+            cooldown_summary: CompactSummary {
+                reason: "cooldown_anomalies".into(),
+                ..CompactSummary::default()
+            },
+            session_summary: CompactSummary {
+                reason: "session_summary".into(),
+                ..CompactSummary::default()
+            },
+            last_attempt: 0,
+            last_mode: None,
         }
     }
 
+    fn flush(&mut self, run: Uuid, missed: u64) -> Result<()> {
+        let mut summaries = Vec::new();
+        if !self.cooldown_summary.is_empty() {
+            let summary = std::mem::replace(
+                &mut self.cooldown_summary,
+                CompactSummary {
+                    reason: "cooldown_anomalies".into(),
+                    ..CompactSummary::default()
+                },
+            );
+            summaries.push(Record {
+                version: 1,
+                product_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                at_ms: utc_ms(),
+                run,
+                attempt: self.last_attempt,
+                mode: self.last_mode,
+                lost_records: self.lost + missed,
+                automatic_trigger: false,
+                detail: Detail::Summary {
+                    summary: Box::new(summary),
+                },
+            });
+        }
+        if !self.session_summary.is_empty() {
+            let summary = std::mem::replace(
+                &mut self.session_summary,
+                CompactSummary {
+                    reason: "session_summary".into(),
+                    ..CompactSummary::default()
+                },
+            );
+            summaries.push(Record {
+                version: 1,
+                product_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                at_ms: utc_ms(),
+                run,
+                attempt: self.last_attempt,
+                mode: self.last_mode,
+                lost_records: self.lost + missed,
+                automatic_trigger: false,
+                detail: Detail::Summary {
+                    summary: Box::new(summary),
+                },
+            });
+        }
+        if summaries.is_empty() {
+            return Ok(());
+        }
+        let result = append(&self.root, self.limit, summaries.iter(), true);
+        if result.is_err() {
+            self.lost += 1;
+        }
+        result
+    }
+
     fn record(&mut self, now: Instant, mut record: Record, missed: u64) -> Result<()> {
+        self.last_attempt = record.attempt;
+        if record.mode.is_some() {
+            self.last_mode = record.mode;
+        }
         let (auto, mark, durable) = match &record.detail {
-            Detail::Window { window } => (window.anomaly(), false, false),
+            Detail::Window { window } => {
+                let anomaly = window.anomaly();
+                self.session_summary.absorb_window(window, false);
+                (anomaly, false, false)
+            }
             Detail::Event { phase, .. } => (phase.triggers(), false, phase.durable()),
+            Detail::Summary { .. } => (false, false, false),
             Detail::Mark => (false, true, true),
         };
         let width = match &record.detail {
@@ -359,16 +559,48 @@ impl Collector {
         }
         record.lost_records = self.lost + missed;
         record.automatic_trigger = automatic;
+        if auto && !active && !automatic && !mark {
+            match &record.detail {
+                Detail::Window { window } => self.cooldown_summary.absorb_window(window, true),
+                Detail::Event { .. } => self.cooldown_summary.suppressed_anomalies += 1,
+                _ => {}
+            }
+        }
+        let run = record.run;
+        let at_ms = record.at_ms;
         self.ring.push_back((now, record, false));
         if !active && !automatic && !mark {
             return Ok(());
         }
+        let cooldown_record = (!self.cooldown_summary.is_empty()).then(|| {
+            let summary = std::mem::replace(
+                &mut self.cooldown_summary,
+                CompactSummary {
+                    reason: "cooldown_anomalies".into(),
+                    ..CompactSummary::default()
+                },
+            );
+            Record {
+                version: 1,
+                product_version: Some(env!("CARGO_PKG_VERSION").to_string()),
+                at_ms,
+                run,
+                attempt: self.last_attempt,
+                mode: self.last_mode,
+                lost_records: self.lost + missed,
+                automatic_trigger: false,
+                detail: Detail::Summary {
+                    summary: Box::new(summary),
+                },
+            }
+        });
         let result = append(
             &self.root,
             self.limit,
             self.ring
                 .iter()
-                .filter_map(|(_, record, written)| (!written).then_some(record)),
+                .filter_map(|(_, record, written)| (!written).then_some(record))
+                .chain(cooldown_record.iter()),
             durable || automatic,
         );
         if automatic {

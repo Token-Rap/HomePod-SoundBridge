@@ -3,8 +3,10 @@ use std::ffi::c_void;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
@@ -23,6 +25,9 @@ use windows_sys::Win32::Networking::WinHttp::{
     WinHttpOpen, WinHttpOpenRequest, WinHttpQueryDataAvailable, WinHttpQueryHeaders,
     WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
     WinHttpSetTimeouts,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 use windows_sys::w;
 
@@ -519,12 +524,54 @@ pub fn fetch_latest_release(current: &SemVer) -> Result<CheckOutcome> {
     parse_github_release(&body, current)
 }
 
-pub fn download_verified_release(root: &Path, release: &ReleaseInfo) -> Result<VerifiedDownload> {
+pub fn atomic_replace_file(source: &Path, destination: &Path) -> Result<()> {
+    let src_w: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
+    let dst_w: Vec<u16> = destination.as_os_str().encode_wide().chain([0]).collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error()).with_context(|| {
+            format!(
+                "atomically replace {} with {}",
+                destination.display(),
+                source.display()
+            )
+        });
+    }
+    Ok(())
+}
+
+pub fn cleanup_stale_parts(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) == Some("part") {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+pub fn download_verified_release_cancellable(
+    root: &Path,
+    release: &ReleaseInfo,
+    cancel: &AtomicBool,
+) -> Result<VerifiedDownload> {
     let assets = release
         .assets
         .as_ref()
         .context("release does not include verified Windows x64 ZIP and SHA-256 assets")?;
 
+    ensure!(
+        !cancel.load(AtomicOrdering::Relaxed),
+        "update download cancelled"
+    );
     let sha_bytes = http_get_bytes(&assets.sha256_url, &[], MAX_SHA256_BYTES, API_TIMEOUT_MS)
         .context("download SHA-256 checksum file")?;
     let sha_text =
@@ -534,30 +581,41 @@ pub fn download_verified_release(root: &Path, release: &ReleaseInfo) -> Result<V
     let target_dir = root.join("updates").join(&release.tag);
     fs::create_dir_all(&target_dir)
         .with_context(|| format!("create update directory {}", target_dir.display()))?;
+    cleanup_stale_parts(&target_dir);
     let final_zip = target_dir.join(&assets.zip_name);
     let final_sha = target_dir.join(EXPECTED_SHA256_ASSET);
     let temp_zip = target_dir.join(format!("{}.{}.part", assets.zip_name, Uuid::new_v4()));
+    let temp_sha = target_dir.join(format!("{}.{}.part", EXPECTED_SHA256_ASSET, Uuid::new_v4()));
 
     let outcome = (|| -> Result<String> {
-        http_download_to_file(
+        http_download_to_file_cancellable(
             &assets.zip_url,
             &temp_zip,
             MAX_ZIP_BYTES,
             DOWNLOAD_CONNECT_TIMEOUT_MS,
             DOWNLOAD_RECEIVE_TIMEOUT_MS,
+            cancel,
         )
         .context("download release ZIP archive")?;
+        ensure!(
+            !cancel.load(AtomicOrdering::Relaxed),
+            "update download cancelled"
+        );
         let verified = verify_sha256_file(&temp_zip, &expected_hash)?;
-        if final_zip.exists() {
-            let _ = fs::remove_file(&final_zip);
+        // Atomically replace without deleting a previously verified ZIP first.
+        atomic_replace_file(&temp_zip, &final_zip).context("finalize verified release archive")?;
+        let sha_content = format!("{verified}  {}\n", assets.zip_name);
+        if fs::write(&temp_sha, sha_content).is_ok()
+            && atomic_replace_file(&temp_sha, &final_sha).is_err()
+        {
+            let _ = fs::remove_file(&temp_sha);
         }
-        fs::rename(&temp_zip, &final_zip).context("finalize verified release archive")?;
-        let _ = fs::write(&final_sha, format!("{verified}  {}\n", assets.zip_name));
         Ok(verified)
     })();
 
     if outcome.is_err() {
         let _ = fs::remove_file(&temp_zip);
+        let _ = fs::remove_file(&temp_sha);
     }
 
     let sha256 = outcome?;
@@ -674,12 +732,13 @@ fn http_get_bytes(
     Ok(output)
 }
 
-fn http_download_to_file(
+fn http_download_to_file_cancellable(
     url: &str,
     destination: &Path,
     max_bytes: u64,
     connect_timeout_ms: i32,
     receive_timeout_ms: i32,
+    cancel: &AtomicBool,
 ) -> Result<()> {
     let mut file = OpenOptions::new()
         .create_new(true)
@@ -693,6 +752,10 @@ fn http_download_to_file(
         connect_timeout_ms,
         receive_timeout_ms,
         |chunk| {
+            ensure!(
+                !cancel.load(AtomicOrdering::Relaxed),
+                "update download cancelled"
+            );
             file.write_all(chunk)?;
             Ok(())
         },
@@ -931,6 +994,7 @@ pub struct UpdateTracker {
     current: SemVer,
     enabled: bool,
     phase: UpdatePhase,
+    verified_download: Option<VerifiedDownload>,
     last_notified_version: Option<String>,
     last_checked_utc_ms: Option<u64>,
     next_auto_check_at: Option<Instant>,
@@ -948,6 +1012,7 @@ impl UpdateTracker {
             current,
             enabled,
             phase: UpdatePhase::Idle,
+            verified_download: None,
             last_notified_version,
             last_checked_utc_ms: None,
             next_auto_check_at: enabled.then_some(now + STARTUP_CHECK_DELAY),
@@ -987,6 +1052,48 @@ impl UpdateTracker {
             UpdatePhase::Downloaded { zip_path, .. } => Some(zip_path.as_path()),
             _ => None,
         }
+    }
+
+    pub fn verify_before_reveal(&mut self) -> Result<PathBuf> {
+        let (release, zip_path, sha256) = match &self.phase {
+            UpdatePhase::Downloaded {
+                release,
+                zip_path,
+                sha256,
+            } => (release.clone(), zip_path.clone(), sha256.clone()),
+            _ => bail!("no verified update archive is ready"),
+        };
+        match verify_sha256_file(&zip_path, &sha256) {
+            Ok(_) => Ok(zip_path),
+            Err(error) => {
+                self.verified_download = None;
+                let message = format!("verified update file changed or missing: {error:#}");
+                self.phase = UpdatePhase::Error {
+                    message: message.clone(),
+                    release: Some(release),
+                    show_notice: true,
+                };
+                bail!("{message}");
+            }
+        }
+    }
+
+    pub fn reverify_downloaded_state(&mut self) -> bool {
+        let UpdatePhase::Downloaded {
+            release,
+            zip_path,
+            sha256,
+        } = &self.phase
+        else {
+            return true;
+        };
+        if verify_sha256_file(zip_path, sha256).is_ok() {
+            return true;
+        }
+        let release = release.clone();
+        self.verified_download = None;
+        self.phase = UpdatePhase::Available(release);
+        false
     }
 
     pub fn set_enabled(&mut self, enabled: bool, now: Instant) {
@@ -1052,7 +1159,32 @@ impl UpdateTracker {
                 } else {
                     None
                 };
-                self.phase = UpdatePhase::Available(release);
+                // Preserve verified download across same-version rechecks ONLY if on-disk SHA-256 still matches.
+                let still_verified = self
+                    .verified_download
+                    .as_ref()
+                    .filter(|dl| dl.version == release.version)
+                    .and_then(|dl| {
+                        verify_sha256_file(&dl.zip_path, &dl.sha256)
+                            .ok()
+                            .map(|_| dl.clone())
+                    });
+                if let Some(dl) = still_verified {
+                    self.phase = UpdatePhase::Downloaded {
+                        release,
+                        zip_path: dl.zip_path,
+                        sha256: dl.sha256,
+                    };
+                } else {
+                    if self
+                        .verified_download
+                        .as_ref()
+                        .is_some_and(|dl| dl.version == release.version)
+                    {
+                        self.verified_download = None;
+                    }
+                    self.phase = UpdatePhase::Available(release);
+                }
                 CheckReaction {
                     notify_balloon,
                     persist_notified_version,
@@ -1060,6 +1192,7 @@ impl UpdateTracker {
                 }
             }
             Ok(CheckOutcome::UpToDate { latest, .. }) => {
+                self.verified_download = None;
                 self.phase = UpdatePhase::UpToDate {
                     latest,
                     show_notice: manual,
@@ -1071,11 +1204,30 @@ impl UpdateTracker {
                 }
             }
             Err(error) => {
-                self.phase = UpdatePhase::Error {
-                    message: format!("{error:#}"),
-                    release: previous,
-                    show_notice: manual,
-                };
+                // Keep a verified download intact if a background recheck failed.
+                let retained = previous.as_ref().and_then(|rel| {
+                    self.verified_download
+                        .as_ref()
+                        .filter(|dl| dl.version == rel.version)
+                        .and_then(|dl| {
+                            verify_sha256_file(&dl.zip_path, &dl.sha256)
+                                .ok()
+                                .map(|_| (rel.clone(), dl.clone()))
+                        })
+                });
+                if !manual && let Some((release, dl)) = retained {
+                    self.phase = UpdatePhase::Downloaded {
+                        release,
+                        zip_path: dl.zip_path,
+                        sha256: dl.sha256,
+                    };
+                } else {
+                    self.phase = UpdatePhase::Error {
+                        message: format!("{error:#}"),
+                        release: previous,
+                        show_notice: manual,
+                    };
+                }
                 CheckReaction {
                     notify_balloon: None,
                     persist_notified_version: None,
@@ -1109,6 +1261,7 @@ impl UpdateTracker {
         };
         match (result, release) {
             (Ok(download), Some(release)) => {
+                self.verified_download = Some(download.clone());
                 self.phase = UpdatePhase::Downloaded {
                     release,
                     zip_path: download.zip_path,
@@ -1644,5 +1797,87 @@ mod tests {
         // Only 2 units available before NUL; '🎵' takes 2 units so it must not be half-written.
         assert_eq!(tighter[1], 0);
         assert_eq!(String::from_utf16(&tighter[..1]).unwrap(), "A");
+    }
+
+    #[test]
+    fn downloaded_state_survives_same_version_recheck_and_detects_replaced_zip() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("soundbridge-upd-recheck-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let zip_path = dir.join(EXPECTED_ZIP_ASSET);
+        let original = b"verified release zip bytes";
+        fs::write(&zip_path, original)?;
+        let sha256 = hex::encode(Sha256::digest(original));
+
+        let t0 = Instant::now();
+        let current = SemVer::parse("0.2.3")?;
+        let CheckOutcome::UpdateAvailable(v024) =
+            parse_github_release(&sample_release_json("v0.2.4", false, false, true), &current)?
+        else {
+            bail!("expected UpdateAvailable");
+        };
+
+        let mut tracker = UpdateTracker::new(current, true, None, t0);
+        assert!(tracker.begin_check(true, t0));
+        tracker.apply_check_result(Ok(CheckOutcome::UpdateAvailable(v024.clone())), 1_000, t0);
+        assert!(tracker.begin_download().is_some());
+        tracker.apply_download_result(Ok(VerifiedDownload {
+            version: v024.version.clone(),
+            zip_path: zip_path.clone(),
+            sha256: sha256.clone(),
+        }));
+        assert_eq!(tracker.snapshot()["status"], "downloaded");
+
+        // Same-version recheck with intact ZIP must PRESERVE Downloaded state!
+        assert!(tracker.begin_check(true, t0 + Duration::from_secs(5)));
+        tracker.apply_check_result(
+            Ok(CheckOutcome::UpdateAvailable(v024.clone())),
+            6_000,
+            t0 + Duration::from_secs(5),
+        );
+        assert_eq!(
+            tracker.snapshot()["status"],
+            "downloaded",
+            "same-version recheck must not discard intact verified download"
+        );
+        assert_eq!(tracker.verify_before_reveal()?, zip_path);
+
+        // Replace/tamper ZIP on disk: verify_before_reveal must reject and transition to actionable Error!
+        fs::write(&zip_path, b"tampered zip content")?;
+        assert!(tracker.verify_before_reveal().is_err());
+        assert_eq!(tracker.snapshot()["status"], "error");
+        assert!(tracker.available_release().is_some());
+        // Retry download is immediately available.
+        assert!(tracker.begin_download().is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn atomic_replace_preserves_prior_zip_on_failure_and_cleans_stale_parts() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("soundbridge-upd-atomic-{}", Uuid::new_v4()));
+        fs::create_dir_all(&dir)?;
+        let final_zip = dir.join(EXPECTED_ZIP_ASSET);
+        let stale_part = dir.join("old.zip.1234.part");
+        let new_part = dir.join("new.zip.5678.part");
+
+        fs::write(&final_zip, b"prior good archive")?;
+        fs::write(&stale_part, b"interrupted partial download")?;
+        cleanup_stale_parts(&dir);
+        assert!(!stale_part.exists(), "stale .part file must be cleaned up");
+        assert!(final_zip.exists(), "good final ZIP must remain untouched");
+
+        // Failed atomic replace (non-existent source) must preserve prior good ZIP!
+        assert!(atomic_replace_file(&dir.join("missing.part"), &final_zip).is_err());
+        assert_eq!(fs::read(&final_zip)?, b"prior good archive");
+
+        // Successful atomic replace swaps in the new archive cleanly.
+        fs::write(&new_part, b"new verified archive")?;
+        atomic_replace_file(&new_part, &final_zip)?;
+        assert!(!new_part.exists());
+        assert_eq!(fs::read(&final_zip)?, b"new verified archive");
+
+        let _ = fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

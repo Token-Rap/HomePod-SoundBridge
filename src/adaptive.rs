@@ -1,9 +1,9 @@
 // Network buffer controller based on GeoAtom/HomePodCast v1.2.3 (MIT, Geo Gu).
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::net::Ipv4Addr;
 use std::ptr::null;
 use std::sync::{
-    Arc,
+    Arc, Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
@@ -18,10 +18,13 @@ use windows_sys::Win32::NetworkManagement::IpHelper::{
 use crate::state::{BUFFER_MS, DEFAULT_BUFFER_MS};
 
 const HISTORY: Duration = Duration::from_secs(120);
-const SPIKE_HISTORY: Duration = Duration::from_secs(600);
+const SPIKE_HISTORY: Duration = Duration::from_secs(480);
+const SPIKE_CALM_DECAY_START: Duration = Duration::from_secs(240);
 const SPIKE_BUCKET: Duration = Duration::from_secs(5);
 const RESEND_COOLDOWN: Duration = Duration::from_secs(180);
 const RESEND_BURST_WINDOW: Duration = Duration::from_secs(2);
+const TARGET_MEMORY_TTL: Duration = Duration::from_secs(15 * 60);
+const MIN_REAL_PROBES_FOR_DECAY: usize = 5;
 const GUARD_MS: f64 = 8.0;
 const HEADROOM_MS: f64 = 5.0;
 const PACKET_MS: f64 = 8.0;
@@ -36,6 +39,49 @@ const MAX_RAISE_MS_PER_SEC: f64 = 25.0;
 const MAX_DECAY_MS_PER_SEC: f64 = 4.0;
 const DECAY_HOLD: Duration = Duration::from_secs(15);
 const ICMP_TIMEOUT_MS: u32 = 400;
+
+#[derive(Clone, Copy, Debug)]
+pub enum ProbeSample {
+    Real(f64),
+    Timeout(f64),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct LinkHint {
+    pub buffer_ms: u32,
+    pub updated_at: Instant,
+}
+
+fn target_memory() -> &'static Mutex<HashMap<String, LinkHint>> {
+    static MEMORY: OnceLock<Mutex<HashMap<String, LinkHint>>> = OnceLock::new();
+    MEMORY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn record_target_hint(target_id: &str, buffer_ms: u32, now: Instant) {
+    let mut map = target_memory()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    map.insert(
+        target_id.to_ascii_lowercase(),
+        LinkHint {
+            buffer_ms,
+            updated_at: now,
+        },
+    );
+}
+
+pub fn recall_target_hint(target_id: &str, now: Instant) -> Option<u32> {
+    let mut map = target_memory()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    let key = target_id.to_ascii_lowercase();
+    let hint = map.get(&key).copied()?;
+    if now.saturating_duration_since(hint.updated_at) > TARGET_MEMORY_TTL {
+        map.remove(&key);
+        return None;
+    }
+    Some(hint.buffer_ms)
+}
 
 fn percentile(sorted: &[f64], p: usize, reject_single_outlier: bool) -> f64 {
     let len = sorted.len();
@@ -65,14 +111,20 @@ impl Recent {
 
 pub struct Adaptive {
     rtt: Recent,
+    timeouts: Recent,
     late: Recent,
     spike_origin: Option<Instant>,
     spike_buckets: VecDeque<(u64, Instant, f64)>,
+    last_significant_spike: Option<Instant>,
     last_resend: Option<Instant>,
     resend_burst_packets: u64,
     resend_floor: f64,
     decay_inhibit_until: Option<Instant>,
+    initial_floor: f64,
+    upper_ms: f64,
     target: f64,
+    saturated: bool,
+    probes_missing: bool,
     last_update: Option<Instant>,
     below_since: Option<Instant>,
     raised: bool,
@@ -82,16 +134,31 @@ pub struct Adaptive {
 
 impl Default for Adaptive {
     fn default() -> Self {
+        Self::with_bounds(DEFAULT_BUFFER_MS, *BUFFER_MS.end())
+    }
+}
+
+impl Adaptive {
+    pub fn with_bounds(initial_ms: u32, max_ms: u32) -> Self {
+        let lower = *BUFFER_MS.start();
+        let upper = max_ms.clamp(lower, *BUFFER_MS.end());
+        let initial = initial_ms.clamp(lower, upper);
         Self {
             rtt: Recent(VecDeque::new()),
+            timeouts: Recent(VecDeque::new()),
             late: Recent(VecDeque::new()),
             spike_origin: None,
             spike_buckets: VecDeque::new(),
+            last_significant_spike: None,
             last_resend: None,
             resend_burst_packets: 0,
             resend_floor: 0.0,
             decay_inhibit_until: None,
-            target: f64::from(DEFAULT_BUFFER_MS),
+            initial_floor: f64::from(initial.max(DEFAULT_BUFFER_MS).min(upper)),
+            upper_ms: f64::from(upper),
+            target: f64::from(initial),
+            saturated: false,
+            probes_missing: true,
             last_update: None,
             below_since: None,
             raised: false,
@@ -99,9 +166,15 @@ impl Default for Adaptive {
             decaying: false,
         }
     }
-}
 
-impl Adaptive {
+    pub fn is_saturated(&self) -> bool {
+        self.saturated
+    }
+
+    pub fn probes_missing(&self) -> bool {
+        self.probes_missing
+    }
+
     pub fn resend(&mut self, now: Instant, packets: u64) {
         if packets == 0 {
             return;
@@ -119,10 +192,17 @@ impl Adaptive {
         let boost = (RESEND_BASE_BOOST_MS
             + (burst.saturating_sub(1) as f64) * RESEND_PER_PACKET_BOOST_MS)
             .min(RESEND_MAX_BOOST_MS);
-        let upper = f64::from(*BUFFER_MS.end());
+        let upper = self.upper_ms;
         if self.raised || burst >= 2 || self.target < f64::from(DEFAULT_BUFFER_MS) {
             self.resend_floor = self.resend_floor.max((self.target + boost).min(upper));
             self.decay_inhibit_until = Some(now + RESEND_COOLDOWN);
+        }
+    }
+
+    pub fn probe(&mut self, at: Instant, sample: ProbeSample) {
+        match sample {
+            ProbeSample::Real(ms) => self.rtt(at, ms),
+            ProbeSample::Timeout(ms) => self.rtt_timeout(at, ms),
         }
     }
 
@@ -131,6 +211,22 @@ impl Adaptive {
             return;
         }
         self.rtt.add(at, ms);
+        self.record_spike(at, ms);
+    }
+
+    pub fn rtt_timeout(&mut self, at: Instant, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
+        self.timeouts.add(at, ms);
+        self.record_spike(at, ms);
+    }
+
+    fn record_spike(&mut self, at: Instant, ms: f64) {
+        if ms >= 120.0 {
+            self.last_significant_spike =
+                Some(self.last_significant_spike.map_or(at, |prev| prev.max(at)));
+        }
         let origin = *self.spike_origin.get_or_insert(at);
         let bucket = at.saturating_duration_since(origin).as_secs() / SPIKE_BUCKET.as_secs();
         if let Some((last_bucket, last_at, peak)) = self.spike_buckets.back_mut()
@@ -151,6 +247,11 @@ impl Adaptive {
             .values(now)
             .filter(|ms| ms.is_finite() && *ms >= 0.0)
             .collect();
+        let timeout_samples: Vec<f64> = self
+            .timeouts
+            .values(now)
+            .filter(|ms| ms.is_finite() && *ms >= 0.0)
+            .collect();
         while self
             .spike_buckets
             .front()
@@ -166,8 +267,14 @@ impl Adaptive {
             self.decay_inhibit_until = None;
             self.resend_floor = 0.0;
         }
+        let real_count = rtt_samples.len();
+        self.probes_missing = real_count == 0;
+        let has_enough_real_probes =
+            real_count >= MIN_REAL_PROBES_FOR_DECAY && timeout_samples.is_empty();
         let (min_rtt, short_rtt) = if rtt_samples.is_empty() {
-            (5.0, 15.0)
+            // Unknown or ICMP-blocked link: NEVER invent a low 15 ms RTT that causes decay to 28 ms.
+            let conservative_rtt = (self.initial_floor - GUARD_MS - HEADROOM_MS).max(15.0);
+            (conservative_rtt.min(20.0), conservative_rtt)
         } else {
             rtt_samples.sort_by(f64::total_cmp);
             let pct = if recent_resend {
@@ -180,7 +287,14 @@ impl Adaptive {
                 percentile(&rtt_samples, pct, !recent_resend),
             )
         };
-        let spike_rtt = if self.spike_buckets.len() >= 2 {
+        let timeout_rtt = if timeout_samples.len() >= 2 {
+            timeout_samples.iter().copied().fold(0.0_f64, f64::max)
+        } else if !timeout_samples.is_empty() && recent_resend {
+            timeout_samples[0]
+        } else {
+            0.0
+        };
+        let raw_spike_rtt = if self.spike_buckets.len() >= 2 {
             let mut peaks: Vec<f64> = self
                 .spike_buckets
                 .iter()
@@ -192,16 +306,38 @@ impl Adaptive {
         } else {
             0.0
         };
-        let effective_rtt = short_rtt.max(spike_rtt);
+        // Avoid pinning a high floor for 10 full minutes after spikes genuinely stop:
+        // once calm for > SPIKE_CALM_DECAY_START, smoothly relax spike_rtt toward short_rtt.
+        let spike_rtt = if raw_spike_rtt > short_rtt
+            && let Some(last_spike) = self.last_significant_spike
+            && let calm = now.saturating_duration_since(last_spike)
+            && calm > SPIKE_CALM_DECAY_START
+        {
+            let decay_span = SPIKE_HISTORY
+                .saturating_sub(SPIKE_CALM_DECAY_START)
+                .as_secs_f64()
+                .max(1.0);
+            let progress =
+                ((calm - SPIKE_CALM_DECAY_START).as_secs_f64() / decay_span).clamp(0.0, 1.0);
+            raw_spike_rtt - (raw_spike_rtt - short_rtt) * progress
+        } else {
+            raw_spike_rtt
+        };
+        let effective_rtt = short_rtt.max(spike_rtt).max(timeout_rtt);
         let mut need = GUARD_MS + late_ms + effective_rtt;
         if recent_resend {
             need = need.max(GUARD_MS + late_ms + PACKET_MS + 2.0 * min_rtt);
         }
         let lower = f64::from(*BUFFER_MS.start());
-        let upper = f64::from(*BUFFER_MS.end());
-        let desired = (need.clamp(lower, upper) + HEADROOM_MS)
-            .max(self.resend_floor)
-            .min(upper);
+        let upper = self.upper_ms;
+        let unclamped_desired = (need.max(lower) + HEADROOM_MS).max(self.resend_floor);
+        self.saturated = unclamped_desired >= upper;
+        let mut desired = unclamped_desired.min(upper);
+        if !has_enough_real_probes {
+            // Without confirmed real ICMP probes (or while timeouts are active), never decay below
+            // the conservative floor (still allowing raises on stalls/resends).
+            desired = desired.max(self.initial_floor.min(upper));
+        }
 
         let dt = self.last_update.map_or(1.0, |prev| {
             now.saturating_duration_since(prev).as_secs_f64()
@@ -253,7 +389,7 @@ impl Adaptive {
 }
 
 pub struct Ping {
-    pub samples: mpsc::Receiver<(Instant, f64)>,
+    pub samples: mpsc::Receiver<(Instant, ProbeSample)>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -299,7 +435,7 @@ impl Ping {
                         .then(|| unsafe { (*reply.as_ptr().cast::<ICMP_ECHO_REPLY>()).Status });
                     if status == Some(0) {
                         seen_reply = true;
-                        let _ = send.try_send((now, elapsed_ms));
+                        let _ = send.try_send((now, ProbeSample::Real(elapsed_ms)));
                     } else if seen_reply
                         && !stopping.load(Ordering::Relaxed)
                         && (status == Some(IP_REQ_TIMED_OUT)
@@ -307,7 +443,10 @@ impl Ping {
                     {
                         // Once ICMP replies work on this link, a timeout represents a real
                         // >=ICMP_TIMEOUT_MS Wi-Fi stall rather than an ICMP firewall block.
-                        let _ = send.try_send((now, elapsed_ms.max(f64::from(ICMP_TIMEOUT_MS))));
+                        let _ = send.try_send((
+                            now,
+                            ProbeSample::Timeout(elapsed_ms.max(f64::from(ICMP_TIMEOUT_MS))),
+                        ));
                     }
                 }
                 unsafe { IcmpCloseHandle(handle) };
@@ -597,5 +736,65 @@ mod tests {
             }
         }
         assert_eq!(buffer.update(now, Duration::from_secs(2)), 400);
+    }
+
+    #[test]
+    fn blocked_or_missing_icmp_probes_never_decay_below_conservative_floor() {
+        let start = Instant::now();
+        let mut buffer = Adaptive::default();
+        let mut now = start;
+        // Run 120 seconds with zero ICMP samples (firewall-blocked or IPv6 link).
+        for _ in 0..120 {
+            let target = buffer.update(now, Duration::ZERO);
+            assert!(
+                target >= DEFAULT_BUFFER_MS,
+                "missing ICMP probes must NEVER decay below conservative floor (got {target} ms)"
+            );
+            assert!(buffer.probes_missing());
+            now += Duration::from_secs(1);
+        }
+        // A real resend still raises buffer safely even without ICMP, and later holds >= 60 ms.
+        buffer.resend(now, 4);
+        now += Duration::from_secs(1);
+        let boosted = buffer.update(now, Duration::ZERO);
+        assert!(boosted > DEFAULT_BUFFER_MS);
+        now += RESEND_COOLDOWN + Duration::from_secs(60);
+        let mut settled = boosted;
+        for _ in 0..40 {
+            settled = buffer.update(now, Duration::ZERO);
+            now += Duration::from_secs(1);
+        }
+        assert!(
+            settled >= DEFAULT_BUFFER_MS,
+            "must not decay below conservative floor when ICMP remains missing (got {settled} ms)"
+        );
+    }
+
+    #[test]
+    fn render_hint_bounds_saturation_synthetic_timeouts_and_target_memory() {
+        let now = Instant::now();
+        // 300 ms render hint caps available slack at 200 ms -> Adaptive must bound and report saturation.
+        let mut capped = Adaptive::with_bounds(DEFAULT_BUFFER_MS, 200);
+        let mut t = now;
+        for _ in 0..10 {
+            capped.probe(t, ProbeSample::Timeout(400.0));
+            capped.update(t, Duration::ZERO);
+            t += Duration::from_secs(1);
+        }
+        let target = capped.update(t, Duration::ZERO);
+        assert_eq!(target, 200);
+        assert!(capped.is_saturated());
+
+        // Per-target reconnect evidence is remembered within TTL.
+        let target_id = "test-homepod-memory-id";
+        record_target_hint(target_id, 185, now);
+        assert_eq!(
+            recall_target_hint(target_id, now + Duration::from_secs(60)),
+            Some(185)
+        );
+        assert_eq!(
+            recall_target_hint(target_id, now + TARGET_MEMORY_TTL + Duration::from_secs(1)),
+            None
+        );
     }
 }

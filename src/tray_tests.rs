@@ -105,7 +105,7 @@ fn noop_update_hooks() -> UpdateHooks {
                 latest: Some(current.clone()),
             })
         }),
-        download: Arc::new(|_, _| anyhow::bail!("unexpected download in noop hooks")),
+        download: Arc::new(|_, _, _| anyhow::bail!("unexpected download in noop hooks")),
         notify: Arc::new(|_, _, _, _| {}),
         open_url: Arc::new(|_| Ok(())),
         open_folder: Arc::new(|_| Ok(())),
@@ -642,7 +642,7 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
     let folder_hook = opened_folders.clone();
     let mock_hooks = UpdateHooks {
         check: Arc::new(move |_| Ok(CheckOutcome::UpdateAvailable(check_release.clone()))),
-        download: Arc::new(|data_root, release| {
+        download: Arc::new(|data_root, release, _cancel| {
             let dir = data_root.join("updates").join(&release.tag);
             fs::create_dir_all(&dir)?;
             let zip = dir.join(update::EXPECTED_ZIP_ASSET);
@@ -1062,4 +1062,125 @@ fn english_locale_labels_have_no_cjk_characters() {
         sha256: "a".repeat(64),
     }));
     check_english_ui(&tracker);
+}
+
+#[test]
+fn persist_then_apply_reducer_rolls_back_readonly_config_and_handles_rapid_switches() -> Result<()>
+{
+    let dev_a = Device {
+        name: "Living Room".into(),
+        id: "AA:BB:CC:DD:EE:01".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], 7000)),
+        model: "AudioAccessory5,1".into(),
+        flags: 4,
+        features: 1 << 43,
+        access: None,
+        password: false,
+    };
+    let dev_b = Device {
+        name: "Bedroom".into(),
+        id: "AA:BB:CC:DD:EE:02".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], 7001)),
+        model: "AudioAccessory5,1".into(),
+        flags: 4,
+        features: 1 << 43,
+        access: None,
+        password: false,
+    };
+
+    let mut config = Config {
+        target: Some(dev_a.id.clone()),
+        auto_connect: true,
+        reconnect: true,
+        ..Config::default()
+    };
+    let mut auto_pending = true;
+    let mut pending: Option<Device> = None;
+
+    // 1. Read-only / failing save must NOT mutate target, auto_pending, or pending (and never stop active job).
+    let err = reduce_select_target(
+        &mut config,
+        &mut auto_pending,
+        &mut pending,
+        true,
+        &dev_b,
+        false,
+        |_| anyhow::bail!("config.json is read-only"),
+    );
+    assert!(err.is_err());
+    assert_eq!(config.target.as_deref(), Some(dev_a.id.as_str()));
+    assert!(auto_pending);
+    assert!(pending.is_none());
+
+    // 2. Failing toggle rolls back without mutating config or auto_pending.
+    assert!(
+        reduce_toggle_auto_connect(&mut config, &mut auto_pending, false, |_| {
+            anyhow::bail!("read-only")
+        })
+        .is_err()
+    );
+    assert!(config.auto_connect);
+    assert!(auto_pending);
+
+    // 3. Disabling auto_connect persists first and cancels auto_pending consistently.
+    assert!(reduce_toggle_auto_connect(
+        &mut config,
+        &mut auto_pending,
+        false,
+        |_| Ok(())
+    )?);
+    assert!(!config.auto_connect);
+    assert!(!auto_pending);
+
+    // 4. Same-target double click while active is idempotent (AlreadyActive).
+    assert_eq!(
+        reduce_select_target(
+            &mut config,
+            &mut auto_pending,
+            &mut pending,
+            true,
+            &dev_a,
+            false,
+            |_| Ok(()),
+        )?,
+        TargetTransition::AlreadyActive
+    );
+
+    // 5. Rapid A -> B switch persists target B and schedules pending switch.
+    assert_eq!(
+        reduce_select_target(
+            &mut config,
+            &mut auto_pending,
+            &mut pending,
+            true,
+            &dev_b,
+            false,
+            |_| Ok(()),
+        )?,
+        TargetTransition::Switch
+    );
+    assert_eq!(config.target.as_deref(), Some(dev_b.id.as_str()));
+    assert_eq!(
+        pending.as_ref().map(|d| d.id.as_str()),
+        Some(dev_b.id.as_str())
+    );
+    Ok(())
+}
+
+#[test]
+fn update_check_error_never_leaves_tracker_stuck_in_checking() -> Result<()> {
+    let now = Instant::now();
+    let mut tracker = UpdateTracker::new(SemVer::parse("0.2.3")?, true, None, now);
+    assert!(tracker.begin_check(true, now));
+    assert!(tracker.is_checking());
+    // Simulating spawn failure immediately applies Error so tracker never stays stuck in Checking.
+    tracker.apply_check_result(
+        Err(anyhow::anyhow!("failed to spawn update check thread")),
+        diagnostics::utc_ms(),
+        now,
+    );
+    assert!(!tracker.is_checking());
+    assert_eq!(tracker.snapshot()["status"], "error");
+    assert!(tracker.begin_check(true, now + Duration::from_secs(1)));
+    Ok(())
 }

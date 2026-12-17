@@ -15,16 +15,16 @@ use chacha20poly1305::{ChaCha20Poly1305, KeyInit, aead::AeadInPlace};
 use plist::{Dictionary, Value};
 use zeroize::Zeroizing;
 
-use crate::adaptive::{Adaptive, Ping};
+use crate::adaptive::{Adaptive, Ping, ProbeSample};
 use crate::capture::{
-    Capture, FRAMES, FrameRead, Framer, GROW_FLOOR, PCM_BYTES, RATE, sample_bytes,
+    Capture, CaptureCounters, FRAMES, FrameRead, Framer, GROW_FLOOR, PCM_BYTES, RATE, sample_bytes,
 };
 use crate::channel::{Channel, Message, derive, nonce, random, success};
 use crate::diagnostics::{self, Mode, Phase, Trace, Window};
 use crate::discovery::Device;
 use crate::pairing::{self, Credentials};
 use crate::realtime::{RealtimeAudioGuard, TimerResolution};
-use crate::state::{BufferMode, Config, DEFAULT_BUFFER_MS, Log};
+use crate::state::{BUFFER_MS, BufferMode, Config, DEFAULT_BUFFER_MS, Log};
 
 #[cfg(test)]
 #[path = "stream_mock.rs"]
@@ -47,10 +47,25 @@ const QUIET_PEAK: f32 = 0.031_622_78;
 const PACKET_BYTES: usize = 12 + PCM_BYTES + 16 + 8;
 const RETRANSMIT_BACKLOG: usize = 1_024;
 const MAX_RESEND_DATAGRAMS_PER_POLL: usize = 64;
-const MAX_RESEND_COUNT: u16 = 128;
+const MAX_RESEND_RANGE: u16 = RETRANSMIT_BACKLOG as u16;
+const MAX_PENDING_RESENDS: usize = 512;
 const MAX_RESEND_PACKETS_PER_POLL: u64 = 128;
+const MAX_RESEND_TIME_PER_POLL: Duration = Duration::from_millis(2);
+const RESEND_COALESCE_WINDOW: Duration = Duration::from_millis(25);
+const MAX_CATCHUP_PACKETS_PER_TICK: usize = 4;
+const MIN_RENDER_SLACK_MARGIN_FRAMES: u64 = FRAMES as u64;
 const FEEDBACK: Duration = Duration::from_secs(2);
+const FEEDBACK_WARN_TIMEOUT: Duration = Duration::from_secs(3);
+const FEEDBACK_ABORT_TIMEOUT: Duration = Duration::from_secs(9);
+const FEEDBACK_SLICE: Duration = Duration::from_millis(200);
+const TIMING_STALE_WARN: Duration = Duration::from_secs(30);
+const TIMING_CORROBORATE_STALE: Duration = Duration::from_secs(15);
+const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
+const WORKER_JOIN_TIMEOUT: Duration = Duration::from_millis(1_000);
 const GROW_STEP_FRAMES: u64 = 4;
+const GROW_STEP_FAST_FRAMES: u64 = 6;
+const GROW_FAST_THRESHOLD_FRAMES: u64 = (RATE as u64 * 20) / 1_000;
 const PLIST: &[(&str, &str)] = &[("Content-Type", "application/x-apple-binary-plist")];
 
 #[derive(Debug)]
@@ -194,14 +209,77 @@ impl Worker {
             Err(mpsc::TryRecvError::Empty) => Ok(()),
         }
     }
+
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = &self.handle {
+            handle.thread().unpark();
+        }
+    }
+
+    fn join_bounded(&mut self, timeout: Duration) -> bool {
+        self.request_stop();
+        let Some(handle) = self.handle.take() else {
+            return true;
+        };
+        let deadline = Instant::now() + timeout;
+        while !handle.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if handle.is_finished() {
+            let _ = handle.join();
+            true
+        } else {
+            false
+        }
+    }
 }
 
 impl Drop for Worker {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            handle.thread().unpark();
-            let _ = handle.join();
+        let _ = self.join_bounded(WORKER_JOIN_TIMEOUT);
+    }
+}
+
+struct TimingHealth {
+    requests: AtomicU64,
+    // Monotonic ms since clock.epoch + 1 (0 means no valid probe yet).
+    last_probe_ms_plus_one: AtomicU64,
+}
+
+impl TimingHealth {
+    fn new() -> Self {
+        Self {
+            requests: AtomicU64::new(0),
+            last_probe_ms_plus_one: AtomicU64::new(0),
+        }
+    }
+
+    fn record_probe(&self, at: Instant, clock: Clock) {
+        let ms = at.saturating_duration_since(clock.epoch).as_millis() as u64;
+        self.last_probe_ms_plus_one
+            .store(ms.saturating_add(1), Ordering::Relaxed);
+        self.requests.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn count(&self) -> u64 {
+        self.requests.load(Ordering::Relaxed)
+    }
+
+    fn silence_duration(&self, now: Instant, clock: Clock) -> Option<Duration> {
+        let recorded = self.last_probe_ms_plus_one.load(Ordering::Relaxed);
+        if recorded == 0 {
+            return None;
+        }
+        let last_ms = recorded - 1;
+        let now_ms = now.saturating_duration_since(clock.epoch).as_millis() as u64;
+        Some(Duration::from_millis(now_ms.saturating_sub(last_ms)))
+    }
+
+    fn is_stale(&self, now: Instant, clock: Clock, threshold: Duration) -> bool {
+        match self.silence_duration(now, clock) {
+            Some(silence) => silence >= threshold,
+            None => now.saturating_duration_since(clock.epoch) >= Duration::from_secs(8),
         }
     }
 }
@@ -222,7 +300,7 @@ fn start_timing(
     local: IpAddr,
     peer: IpAddr,
     clock: Clock,
-    requests: Arc<AtomicU64>,
+    health: Arc<TimingHealth>,
 ) -> Result<(u16, Worker)> {
     let socket =
         UdpSocket::bind(SocketAddr::new(local, 0)).context("bind AirPlay timing socket")?;
@@ -233,14 +311,15 @@ fn start_timing(
         while !stop.load(Ordering::Relaxed) {
             match socket.recv_from(&mut input) {
                 Ok((count, sender)) if sender.ip() == peer => {
-                    let received = clock.ntp(Instant::now());
+                    let received_at = Instant::now();
+                    let received = clock.ntp(received_at);
                     if let Some(reply) =
                         timing_response(&input[..count], received, clock.ntp(Instant::now()))
                     {
                         socket
                             .send_to(&reply, sender)
                             .context("send timing reply")?;
-                        requests.fetch_add(1, Ordering::Relaxed);
+                        health.record_probe(received_at, clock);
                     }
                 }
                 Ok(_) => (),
@@ -264,14 +343,32 @@ struct ControlSession {
     channel: Channel,
     session: Option<String>,
     log: Log,
+    desynced: bool,
+}
+
+impl ControlSession {
+    fn mark_desynced(&mut self) {
+        self.desynced = true;
+    }
 }
 
 impl Drop for ControlSession {
     fn drop(&mut self) {
+        if self.desynced {
+            self.log
+                .write("AirPlay TEARDOWN skipped: RTSP channel CSeq desynced");
+            return;
+        }
         if let Some(session) = &self.session {
             let result = self
                 .channel
-                .request("TEARDOWN", None, &[("Session", session)], &[])
+                .request_with_timeout(
+                    "TEARDOWN",
+                    None,
+                    &[("Session", session)],
+                    &[],
+                    TEARDOWN_TIMEOUT,
+                )
                 .and_then(|response| success(response, "TEARDOWN"));
             match result {
                 Ok(_) => self.log.write("AirPlay TEARDOWN accepted"),
@@ -281,11 +378,44 @@ impl Drop for ControlSession {
     }
 }
 
+enum ControlCommand {
+    Flush {
+        seq: u16,
+        rtptime: u32,
+        reply: mpsc::SyncSender<Result<()>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FeedbackDecision {
+    KeepWaiting,
+    WarnAndWait,
+    AbortCorroborated,
+    AbortTimedOut,
+}
+
+fn evaluate_feedback_wait(
+    waited: Duration,
+    already_warned: bool,
+    timing_stale: bool,
+) -> FeedbackDecision {
+    if waited >= FEEDBACK_ABORT_TIMEOUT {
+        FeedbackDecision::AbortTimedOut
+    } else if waited >= FEEDBACK_WARN_TIMEOUT && timing_stale {
+        FeedbackDecision::AbortCorroborated
+    } else if waited >= FEEDBACK_WARN_TIMEOUT && !already_warned {
+        FeedbackDecision::WarnAndWait
+    } else {
+        FeedbackDecision::KeepWaiting
+    }
+}
+
 struct Receiver {
     timing: Worker,
     events: Worker,
     feedback: Worker,
-    timing_count: Arc<AtomicU64>,
+    control_tx: mpsc::SyncSender<ControlCommand>,
+    timing_health: Arc<TimingHealth>,
     control: UdpSocket,
     audio: UdpSocket,
     clock: Clock,
@@ -368,10 +498,11 @@ impl Receiver {
             channel,
             session: None,
             log: log.clone(),
+            desynced: false,
         };
-        let timing_count = Arc::new(AtomicU64::new(0));
+        let timing_health = Arc::new(TimingHealth::new());
         let clock = Clock::new()?;
-        let (timing_port, timing) = start_timing(local, peer, clock, timing_count.clone())?;
+        let (timing_port, timing) = start_timing(local, peer, clock, timing_health.clone())?;
         let control = UdpSocket::bind(SocketAddr::new(local, 0))?;
         control.set_nonblocking(true)?;
         let mac = config.sender_id.as_bytes()[..6]
@@ -503,15 +634,135 @@ impl Receiver {
             "AirPlay FLUSH",
         )?;
         rtp.first = true;
+        let (control_tx, control_rx) = mpsc::sync_channel::<ControlCommand>(4);
+        let feedback_timing = timing_health.clone();
         let feedback = Worker::start("airplay-feedback", move |stop| {
+            let mut next_feedback = Instant::now();
+            let mut pending: Option<(String, Instant, bool)> = None;
             while !stop.load(Ordering::Relaxed) {
-                let response = rtsp.channel.request("POST", Some("/feedback"), &[], &[])?;
-                let status = response.status()?;
-                ensure!(
-                    status < 400 || matches!(status, 404 | 405 | 501),
-                    "AirPlay feedback status {status}"
-                );
-                thread::park_timeout(FEEDBACK);
+                while let Ok(command) = control_rx.try_recv() {
+                    match command {
+                        ControlCommand::Flush {
+                            seq,
+                            rtptime,
+                            reply,
+                        } => {
+                            if let Some((pending_cseq, _, _)) = pending.as_ref() {
+                                // Never issue FLUSH while an earlier CSeq reply is still unread.
+                                match rtsp
+                                    .channel
+                                    .receive_rtsp_reply(pending_cseq, Duration::from_millis(500))
+                                {
+                                    Ok(Some(response)) => {
+                                        let status = response.status()?;
+                                        ensure!(
+                                            status < 400 || matches!(status, 404 | 405 | 501),
+                                            "AirPlay feedback status {status}"
+                                        );
+                                        pending = None;
+                                    }
+                                    Ok(None) => {
+                                        rtsp.mark_desynced();
+                                        let _ = reply.send(Err(anyhow!(
+                                            "RTSP feedback pending during FLUSH; fresh session required"
+                                        )));
+                                        bail!(
+                                            "RTSP feedback pending during FLUSH; fresh session required"
+                                        );
+                                    }
+                                    Err(error) => {
+                                        rtsp.mark_desynced();
+                                        let _ = reply.send(Err(anyhow!("{error:#}")));
+                                        return Err(error);
+                                    }
+                                }
+                            }
+                            let session = rtsp.session.as_deref().unwrap_or("0").to_owned();
+                            let info = format!("seq={seq};rtptime={rtptime}");
+                            let outcome = rtsp
+                                .channel
+                                .request_with_timeout(
+                                    "FLUSH",
+                                    None,
+                                    &[
+                                        ("Range", "npt=0-"),
+                                        ("Session", &session),
+                                        ("RTP-Info", &info),
+                                    ],
+                                    &[],
+                                    FLUSH_TIMEOUT,
+                                )
+                                .and_then(|response| success(response, "AirPlay FLUSH"))
+                                .map(|_| ());
+                            if outcome.is_err() {
+                                rtsp.mark_desynced();
+                            }
+                            let _ = reply.send(outcome);
+                        }
+                    }
+                }
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Some((pending_cseq, sent_at, warned)) = pending.as_mut() {
+                    match rtsp
+                        .channel
+                        .receive_rtsp_reply(pending_cseq, FEEDBACK_SLICE)?
+                    {
+                        Some(response) => {
+                            let status = response.status()?;
+                            ensure!(
+                                status < 400 || matches!(status, 404 | 405 | 501),
+                                "AirPlay feedback status {status}"
+                            );
+                            if *warned {
+                                rtsp.log.write(format!(
+                                    "AirPlay delayed feedback CSeq={pending_cseq} recovered after {} ms",
+                                    sent_at.elapsed().as_millis()
+                                ));
+                            }
+                            pending = None;
+                            next_feedback = Instant::now() + FEEDBACK;
+                        }
+                        None => {
+                            let now = Instant::now();
+                            let waited = now.saturating_duration_since(*sent_at);
+                            let timing_stale =
+                                feedback_timing.is_stale(now, clock, TIMING_CORROBORATE_STALE);
+                            match evaluate_feedback_wait(waited, *warned, timing_stale) {
+                                FeedbackDecision::KeepWaiting => {}
+                                FeedbackDecision::WarnAndWait => {
+                                    *warned = true;
+                                    rtsp.log.write(format!(
+                                        "AirPlay feedback CSeq={pending_cseq} delayed ({} ms); awaiting reply while NTP timing is healthy",
+                                        waited.as_millis()
+                                    ));
+                                }
+                                FeedbackDecision::AbortCorroborated => {
+                                    rtsp.mark_desynced();
+                                    bail!(
+                                        "AirPlay feedback timeout ({} ms) corroborated by stale NTP timing",
+                                        waited.as_millis()
+                                    );
+                                }
+                                FeedbackDecision::AbortTimedOut => {
+                                    rtsp.mark_desynced();
+                                    bail!(
+                                        "AirPlay feedback timed out after {} ms without reply",
+                                        waited.as_millis()
+                                    );
+                                }
+                            }
+                        }
+                    }
+                } else if Instant::now() >= next_feedback {
+                    let cseq =
+                        rtsp.channel
+                            .send_rtsp_request("POST", Some("/feedback"), &[], &[])?;
+                    pending = Some((cseq, Instant::now(), false));
+                } else {
+                    thread::park_timeout(Duration::from_millis(50));
+                }
             }
             Ok(())
         })?;
@@ -525,13 +776,31 @@ impl Receiver {
             timing,
             events,
             feedback,
-            timing_count,
+            control_tx,
+            timing_health,
             control,
             audio,
             clock,
             render_ms,
             rtp,
         })
+    }
+
+    fn flush_receiver(&self, seq: u16, rtptime: u32) -> Result<()> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.control_tx
+            .try_send(ControlCommand::Flush {
+                seq,
+                rtptime,
+                reply: reply_tx,
+            })
+            .map_err(|_| anyhow!("AirPlay control channel busy during FLUSH"))?;
+        if let Some(handle) = &self.feedback.handle {
+            handle.thread().unpark();
+        }
+        reply_rx
+            .recv_timeout(FLUSH_TIMEOUT + Duration::from_millis(750))
+            .context("timed out waiting for AirPlay FLUSH confirmation")?
     }
 
     fn check(&self) -> Result<()> {
@@ -543,33 +812,118 @@ impl Receiver {
 
 #[derive(Clone)]
 struct CachedPacket {
+    ext_seq: u64,
     sequence: u16,
+    first_sent: Instant,
+    render_deadline: Instant,
+    last_resent: Option<Instant>,
     packet: [u8; PACKET_BYTES],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CacheLookup {
+    Hit(usize),
+    Future,
+    Evicted,
 }
 
 struct RetransmitCache {
     slots: Box<[Option<CachedPacket>]>,
+    next_ext_seq: u64,
+    inserted: u64,
 }
 
 impl RetransmitCache {
-    fn new() -> Self {
+    fn new(initial_sequence: u16) -> Self {
         const { assert!(RETRANSMIT_BACKLOG.is_power_of_two()) };
         Self {
             slots: vec![None; RETRANSMIT_BACKLOG].into_boxed_slice(),
+            next_ext_seq: 0x1_0000 + u64::from(initial_sequence),
+            inserted: 0,
         }
     }
 
-    fn insert(&mut self, sequence: u16, packet: [u8; PACKET_BYTES]) {
-        self.slots[usize::from(sequence) & (RETRANSMIT_BACKLOG - 1)] =
-            Some(CachedPacket { sequence, packet });
+    fn sync_sequence_anchor(&mut self, sequence: u16) {
+        let current_u16 = (self.next_ext_seq & 0xffff) as u16;
+        if current_u16 != sequence {
+            self.next_ext_seq = (self.next_ext_seq & !0xffff) + u64::from(sequence);
+        }
     }
 
-    fn get(&self, sequence: u16) -> Option<&[u8; PACKET_BYTES]> {
-        self.slots[usize::from(sequence) & (RETRANSMIT_BACKLOG - 1)]
-            .as_ref()
-            .filter(|entry| entry.sequence == sequence)
-            .map(|entry| &entry.packet)
+    fn clear_entries(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
     }
+
+    fn insert(
+        &mut self,
+        sequence: u16,
+        first_sent: Instant,
+        render_deadline: Instant,
+        packet: [u8; PACKET_BYTES],
+    ) -> u64 {
+        self.sync_sequence_anchor(sequence);
+        let ext_seq = self.next_ext_seq;
+        self.next_ext_seq = self.next_ext_seq.wrapping_add(1);
+        self.inserted = self.inserted.saturating_add(1);
+        let index = usize::from(sequence) & (RETRANSMIT_BACKLOG - 1);
+        self.slots[index] = Some(CachedPacket {
+            ext_seq,
+            sequence,
+            first_sent,
+            render_deadline,
+            last_resent: None,
+            packet,
+        });
+        ext_seq
+    }
+
+    fn lookup(&self, sequence: u16) -> CacheLookup {
+        if self.inserted == 0 {
+            return CacheLookup::Future;
+        }
+        let latest_ext = self.next_ext_seq - 1;
+        let latest_seq = (latest_ext & 0xffff) as u16;
+        let diff = sequence.wrapping_sub(latest_seq) as i16;
+        if diff > 0 {
+            return CacheLookup::Future;
+        }
+        let age_packets = (-i32::from(diff)) as u64;
+        if age_packets >= self.inserted || age_packets >= RETRANSMIT_BACKLOG as u64 {
+            return CacheLookup::Evicted;
+        }
+        let target_ext = latest_ext - age_packets;
+        let index = usize::from(sequence) & (RETRANSMIT_BACKLOG - 1);
+        match &self.slots[index] {
+            Some(entry) if entry.ext_seq == target_ext && entry.sequence == sequence => {
+                CacheLookup::Hit(index)
+            }
+            _ => CacheLookup::Evicted,
+        }
+    }
+
+    #[cfg(test)]
+    fn get(&self, sequence: u16) -> Option<&[u8; PACKET_BYTES]> {
+        match self.lookup(sequence) {
+            CacheLookup::Hit(index) => self.slots[index].as_ref().map(|entry| &entry.packet),
+            CacheLookup::Future | CacheLookup::Evicted => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingResend {
+    sequence: u16,
+    ext_seq: u64,
+    render_deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct ResendOutcome {
+    requested_raw: u64,
+    sent: u64,
+    live_demand: u64,
 }
 
 struct Rtp {
@@ -579,22 +933,33 @@ struct Rtp {
     ssrc: u32,
     first: bool,
     backlog: RetransmitCache,
+    pending_resends: Vec<PendingResend>,
+    reply_buf: [u8; PACKET_BYTES + 4],
 }
 
 impl Rtp {
     fn new(cipher: ChaCha20Poly1305, ssrc: u32) -> Result<Self> {
+        let sequence = u16::from_be_bytes(random()?);
         Ok(Self {
             cipher,
-            sequence: u16::from_be_bytes(random()?),
+            sequence,
             nonce: 0,
             ssrc,
             first: true,
-            backlog: RetransmitCache::new(),
+            backlog: RetransmitCache::new(sequence),
+            pending_resends: Vec::with_capacity(MAX_PENDING_RESENDS),
+            reply_buf: [0; PACKET_BYTES + 4],
         })
     }
 
-    fn packet(&mut self, time: u32, pcm: &[u8; PCM_BYTES]) -> Result<[u8; PACKET_BYTES]> {
-        let mut packet = [0; PACKET_BYTES];
+    fn encode_into(
+        &mut self,
+        time: u32,
+        pcm: &[u8; PCM_BYTES],
+        sent_at: Instant,
+        render_deadline: Instant,
+        packet: &mut [u8; PACKET_BYTES],
+    ) -> Result<()> {
         packet[..2].copy_from_slice(&[0x80, if self.first { 0xe0 } else { 0x60 }]);
         packet[2..4].copy_from_slice(&self.sequence.to_be_bytes());
         packet[4..8].copy_from_slice(&time.to_be_bytes());
@@ -613,51 +978,130 @@ impl Rtp {
             .map_err(|_| anyhow!("AirPlay RTP encryption failed"))?;
         tail[..16].copy_from_slice(&tag);
         tail[16..].copy_from_slice(&suffix);
-        self.backlog.insert(self.sequence, packet);
+        self.backlog
+            .insert(self.sequence, sent_at, render_deadline, *packet);
         self.sequence = self.sequence.wrapping_add(1);
         self.first = false;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn packet(&mut self, time: u32, pcm: &[u8; PCM_BYTES]) -> Result<[u8; PACKET_BYTES]> {
+        let now = Instant::now();
+        self.packet_at(time, pcm, now, now + Duration::from_millis(430))
+    }
+
+    #[cfg(test)]
+    fn packet_at(
+        &mut self,
+        time: u32,
+        pcm: &[u8; PCM_BYTES],
+        sent_at: Instant,
+        render_deadline: Instant,
+    ) -> Result<[u8; PACKET_BYTES]> {
+        let mut packet = [0; PACKET_BYTES];
+        self.encode_into(time, pcm, sent_at, render_deadline, &mut packet)?;
         Ok(packet)
     }
 
-    fn resend(&self, control: &UdpSocket, window: &mut Window, now: u64) -> Result<(u64, u64)> {
+    fn reset_epoch_preserve_nonce(&mut self) {
+        // NEVER reset self.nonce with the same key! Only clear pre-FLUSH retransmit slots and mark next packet.
+        self.backlog.clear_entries();
+        self.pending_resends.clear();
+        self.first = true;
+    }
+
+    fn resend(
+        &mut self,
+        control: &UdpSocket,
+        window: &mut Window,
+        now_utc_ms: u64,
+        now: Instant,
+    ) -> Result<ResendOutcome> {
+        self.resend_bounded(
+            control,
+            window,
+            now_utc_ms,
+            now,
+            MAX_RESEND_PACKETS_PER_POLL,
+            MAX_RESEND_TIME_PER_POLL,
+        )
+    }
+
+    fn resend_bounded(
+        &mut self,
+        control: &UdpSocket,
+        window: &mut Window,
+        now_utc_ms: u64,
+        now: Instant,
+        packet_budget: u64,
+        time_budget: Duration,
+    ) -> Result<ResendOutcome> {
+        let wall_start = Instant::now();
         let mut request = [0; 256];
-        let mut requested = 0;
-        let mut sent = 0;
+        let mut requested_raw = 0_u64;
         for _ in 0..MAX_RESEND_DATAGRAMS_PER_POLL {
-            if requested >= MAX_RESEND_PACKETS_PER_POLL {
-                break;
-            }
             match control.recv(&mut request) {
                 Ok(8) if request[0] >> 6 == 2 && request[1] & 0x7f == 0x55 => {
                     let start = u16::from_be_bytes([request[4], request[5]]);
-                    let count = u16::from_be_bytes([request[6], request[7]]).min(MAX_RESEND_COUNT);
-                    if count == 0 {
+                    let raw_count = u16::from_be_bytes([request[6], request[7]]);
+                    if raw_count == 0 {
                         continue;
                     }
-                    requested += u64::from(count);
+                    let count = raw_count.min(MAX_RESEND_RANGE);
+                    if raw_count > count {
+                        window.resend_clipped += u64::from(raw_count - count);
+                    }
+                    requested_raw += u64::from(raw_count);
                     window.resend_requests += 1;
-                    window.resend_requested_packets += u64::from(count);
-                    window.first_resend_ms.get_or_insert(now);
+                    window.resend_requested_packets += u64::from(raw_count);
+                    window.first_resend_ms.get_or_insert(now_utc_ms);
                     for offset in 0..count {
                         let seq = start.wrapping_add(offset);
-                        if let Some(old) = self.backlog.get(seq) {
-                            let mut reply = [0; PACKET_BYTES + 4];
-                            reply[..2].copy_from_slice(&[0x80, 0xd6]);
-                            reply[2..4].copy_from_slice(&seq.to_be_bytes());
-                            reply[4..].copy_from_slice(old);
-                            match send_datagram(control, &reply) {
-                                Ok(true) => {
-                                    sent += 1;
-                                    window.resend_sent += 1;
-                                }
-                                Ok(false) => window.resend_udp_unsent += 1,
-                                Err(error) => {
-                                    window.resend_udp_unsent += 1;
-                                    return Err(error);
-                                }
+                        match self.backlog.lookup(seq) {
+                            CacheLookup::Future => {
+                                window.resend_future += 1;
+                                window.resend_unavailable += 1;
                             }
-                        } else {
-                            window.resend_unavailable += 1;
+                            CacheLookup::Evicted => {
+                                window.resend_evicted += 1;
+                                window.resend_unavailable += 1;
+                            }
+                            CacheLookup::Hit(slot_idx) => {
+                                let Some(entry) = self.backlog.slots[slot_idx].as_ref() else {
+                                    window.resend_evicted += 1;
+                                    window.resend_unavailable += 1;
+                                    continue;
+                                };
+                                let recently_sent = entry.last_resent.is_some_and(|at| {
+                                    now.saturating_duration_since(at) < RESEND_COALESCE_WINDOW
+                                });
+                                let already_queued = self
+                                    .pending_resends
+                                    .iter()
+                                    .any(|item| item.ext_seq == entry.ext_seq);
+                                if recently_sent || already_queued {
+                                    window.resend_duplicates += 1;
+                                    continue;
+                                }
+                                if self.pending_resends.len() >= MAX_PENDING_RESENDS {
+                                    // Evict the lowest-priority queued item (stale or furthest past deadline).
+                                    if let Some((drop_idx, _)) = self
+                                        .pending_resends
+                                        .iter()
+                                        .enumerate()
+                                        .min_by_key(|(_, item)| item.render_deadline)
+                                    {
+                                        self.pending_resends.swap_remove(drop_idx);
+                                        window.resend_clipped += 1;
+                                    }
+                                }
+                                self.pending_resends.push(PendingResend {
+                                    sequence: seq,
+                                    ext_seq: entry.ext_seq,
+                                    render_deadline: entry.render_deadline,
+                                });
+                            }
                         }
                     }
                 }
@@ -674,7 +1118,101 @@ impl Rtp {
                 Err(err) => return Err(err).context("receive AirPlay retransmission requests"),
             }
         }
-        Ok((requested, sent))
+
+        if self.pending_resends.is_empty() {
+            return Ok(ResendOutcome {
+                requested_raw,
+                sent: 0,
+                live_demand: 0,
+            });
+        }
+
+        // Prioritize live deadlines (earliest positive deadline first) ahead of already-stale packets.
+        // We sort so pop() yields the highest-priority item in O(1).
+        self.pending_resends.sort_by(|a, b| {
+            let a_live = a.render_deadline >= now;
+            let b_live = b.render_deadline >= now;
+            match (a_live, b_live) {
+                (true, false) => std::cmp::Ordering::Greater, // live pops first
+                (false, true) => std::cmp::Ordering::Less,
+                (true, true) => b.render_deadline.cmp(&a.render_deadline), // earliest live pops first
+                (false, false) => a.render_deadline.cmp(&b.render_deadline), // least stale pops first
+            }
+        });
+
+        let mut sent = 0_u64;
+        let mut live_demand = 0_u64;
+        while sent < packet_budget {
+            if !time_budget.is_zero() && wall_start.elapsed() >= time_budget {
+                break;
+            }
+            let Some(item) = self.pending_resends.pop() else {
+                break;
+            };
+            let slot_idx = usize::from(item.sequence) & (RETRANSMIT_BACKLOG - 1);
+            let Some(entry) = self.backlog.slots[slot_idx].as_mut() else {
+                window.resend_evicted += 1;
+                window.resend_unavailable += 1;
+                continue;
+            };
+            if entry.ext_seq != item.ext_seq {
+                window.resend_evicted += 1;
+                window.resend_unavailable += 1;
+                continue;
+            }
+            let age_us = now
+                .saturating_duration_since(entry.first_sent)
+                .as_micros()
+                .min(u128::from(u32::MAX)) as u32;
+            window.resend_max_age_us = window.resend_max_age_us.max(age_us);
+            let is_live = entry.render_deadline >= now;
+            let slack_ms = if is_live {
+                entry
+                    .render_deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32
+            } else {
+                let late_ms = now
+                    .saturating_duration_since(entry.render_deadline)
+                    .as_millis()
+                    .min(i32::MAX as u128) as i32;
+                -late_ms
+            };
+            window.record_resend_slack(slack_ms);
+            if is_live {
+                live_demand += 1;
+            } else {
+                window.resend_stale += 1;
+            }
+            // Measure before suppressing late replies: preserve original D6 + ciphertext verbatim.
+            self.reply_buf[..2].copy_from_slice(&[0x80, 0xd6]);
+            self.reply_buf[2..4].copy_from_slice(&item.sequence.to_be_bytes());
+            self.reply_buf[4..].copy_from_slice(&entry.packet);
+            match send_datagram(control, &self.reply_buf) {
+                Ok(true) => {
+                    sent += 1;
+                    window.resend_sent += 1;
+                    entry.last_resent = Some(now);
+                }
+                Ok(false) => {
+                    window.resend_udp_unsent += 1;
+                    // Re-queue if UDP buffer was transiently full and stop this poll.
+                    self.pending_resends.push(item);
+                    break;
+                }
+                Err(error) => {
+                    window.resend_udp_unsent += 1;
+                    return Err(error);
+                }
+            }
+        }
+        window.resend_deferred += self.pending_resends.len() as u64;
+        Ok(ResendOutcome {
+            requested_raw,
+            sent,
+            live_demand,
+        })
     }
 }
 
@@ -700,6 +1238,37 @@ fn sync_packet(first: bool, due: u32, ntp: u64) -> [u8; 20] {
     packet
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StallAction {
+    OnTime,
+    CatchUpBounded,
+    Reanchor,
+}
+
+fn classify_stall(
+    behind_frames: u64,
+    usable_render_slack_frames: u64,
+    retained_pcm_frames: Option<u64>,
+) -> StallAction {
+    // Up to one packet (352 frames / ~7.98 ms) is normal scheduled wake latency, not a stall.
+    if behind_frames <= FRAMES as u64 {
+        return StallAction::OnTime;
+    }
+    let recoverable = match retained_pcm_frames {
+        Some(pcm) => usable_render_slack_frames.min(pcm),
+        None => usable_render_slack_frames,
+    };
+    if behind_frames <= recoverable {
+        StallAction::CatchUpBounded
+    } else {
+        StallAction::Reanchor
+    }
+}
+
+fn frames_to_duration(frames: u64) -> Duration {
+    Duration::from_nanos((u128::from(frames) * 1_000_000_000 / u128::from(RATE)) as u64)
+}
+
 struct SendBuffer {
     deadline_ms: u32,
     lag_frames: u64,
@@ -721,6 +1290,11 @@ impl SendBuffer {
         }
     }
 
+    fn max_buffer_ms(render_ms: u32) -> u32 {
+        let deadline_ms = (DECLARED_MS + RENDER_OFFSET_MS).saturating_sub(render_ms);
+        (*BUFFER_MS.end()).min(deadline_ms)
+    }
+
     fn lag_for(deadline_ms: u32, ms: u32) -> u64 {
         u64::from(deadline_ms.saturating_sub(ms)) * u64::from(RATE) / 1_000
     }
@@ -733,18 +1307,64 @@ impl SendBuffer {
         self.buffer_ms(self.lag_frames)
     }
 
+    fn usable_render_slack_frames(&self) -> u64 {
+        let deadline_frames = u64::from(self.deadline_ms) * u64::from(RATE) / 1_000;
+        deadline_frames
+            .saturating_sub(self.lag_frames)
+            .saturating_sub(MIN_RENDER_SLACK_MARGIN_FRAMES)
+    }
+
+    fn render_deadline(&self, origin: Instant, frame: u64) -> Instant {
+        origin + frames_to_duration(frame) + Duration::from_millis(u64::from(self.deadline_ms))
+    }
+
+    fn is_saturated(&self) -> bool {
+        self.automatic.as_ref().is_some_and(Adaptive::is_saturated)
+    }
+
+    fn probes_missing(&self) -> bool {
+        self.automatic
+            .as_ref()
+            .is_some_and(Adaptive::probes_missing)
+    }
+
+    fn converge_eta_ms(&self) -> u32 {
+        if self.lag_frames == self.target_lag {
+            return 0;
+        }
+        let diff_frames = self.lag_frames.abs_diff(self.target_lag);
+        let packets = if self.lag_frames > self.target_lag {
+            let step = if diff_frames > GROW_FAST_THRESHOLD_FRAMES {
+                GROW_STEP_FAST_FRAMES
+            } else {
+                GROW_STEP_FRAMES
+            };
+            diff_frames.div_ceil(step)
+        } else {
+            diff_frames
+        };
+        let ms = (u128::from(packets) * u128::from(FRAMES as u64) * 1_000) / u128::from(RATE);
+        ms.min(u128::from(u32::MAX)) as u32
+    }
+
     fn update(&mut self, now: Instant, late: Duration, window: &mut Window) -> Option<u32> {
         let automatic = self.automatic.as_mut()?;
         if let Some(ping) = &self.ping {
-            for (at, ms) in ping.samples.try_iter() {
-                automatic.rtt(at, ms);
-                window.rtt(ms);
+            for (at, sample) in ping.samples.try_iter() {
+                automatic.probe(at, sample);
+                match sample {
+                    ProbeSample::Real(ms) => window.rtt(ms),
+                    ProbeSample::Timeout(_) => window.rtt_timeout(),
+                }
             }
         }
         let ms = automatic.update(now, late);
         let target_lag = Self::lag_for(self.deadline_ms, ms);
         let changed = target_lag != self.target_lag;
         self.target_lag = target_lag;
+        window.buffer_saturated = automatic.is_saturated();
+        window.rtt_probes_missing = automatic.probes_missing();
+        window.buffer_converge_eta_ms = self.converge_eta_ms();
         changed.then_some(self.deadline_ms.min(ms))
     }
 
@@ -759,7 +1379,15 @@ impl SendBuffer {
             if available_frames.is_some_and(|available| available < GROW_FLOOR) {
                 return 0;
             }
-            let step = (self.lag_frames - self.target_lag).min(GROW_STEP_FRAMES);
+            let diff = self.lag_frames - self.target_lag;
+            let max_step = if diff > GROW_FAST_THRESHOLD_FRAMES
+                && available_frames.is_none_or(|available| available >= GROW_FLOOR + 2)
+            {
+                GROW_STEP_FAST_FRAMES
+            } else {
+                GROW_STEP_FRAMES
+            };
+            let step = diff.min(max_step);
             -(step as i32)
         } else {
             0
@@ -835,9 +1463,11 @@ pub fn run(
     status: impl FnMut(StreamEvent),
 ) -> Result<Stats> {
     let capture = if matches!(source, Source::Loopback) {
-        Some(Capture::start(runtime.log).inspect_err(|_| {
-            runtime.trace.event(Phase::CaptureStartFailed, None);
-        })?)
+        Some(
+            Capture::start_with_stop(runtime.log, runtime.stop).inspect_err(|_| {
+                runtime.trace.event(Phase::CaptureStartFailed, None);
+            })?,
+        )
     } else {
         None
     };
@@ -865,8 +1495,14 @@ fn run_session(
     let mut receiver = Receiver::connect(device, config, credentials, source, log, stop)
         .inspect_err(|_| trace.event(Phase::SetupFailed, None))?;
     let auto = matches!(source, Source::Loopback) && config.buffer_mode == BufferMode::Auto;
+    let max_auto_ms = SendBuffer::max_buffer_ms(receiver.render_ms);
     let ms = match source {
-        Source::Loopback if auto => DEFAULT_BUFFER_MS,
+        Source::Loopback if auto => {
+            let remembered = crate::adaptive::recall_target_hint(&device.id, Instant::now());
+            remembered
+                .map_or(DEFAULT_BUFFER_MS, |hint| hint.max(DEFAULT_BUFFER_MS))
+                .min(max_auto_ms)
+        }
         Source::Loopback => config.buffer_ms,
         Source::QuietTone => QUIET_BUFFER_MS,
     };
@@ -880,7 +1516,8 @@ fn run_session(
         },
         _ => None,
     };
-    let buffer = SendBuffer::new(receiver.render_ms, ms, auto.then(Adaptive::default), ping);
+    let adaptive = auto.then(|| Adaptive::with_bounds(ms, max_auto_ms));
+    let mut buffer = SendBuffer::new(receiver.render_ms, ms, adaptive, ping);
     if let Some(capture) = capture {
         capture.prepare_for_stream();
     }
@@ -888,13 +1525,20 @@ fn run_session(
     let mut metrics = Metrics::new(capture, &buffer);
     trace.event(Phase::Streaming, None);
     let result = receiver.pump(
-        buffer,
+        &mut buffer,
         capture,
         runtime,
         &mut statistics,
         &mut metrics,
         status,
     );
+    if auto {
+        let learned = buffer
+            .actual_ms()
+            .max(buffer.buffer_ms(buffer.target_lag))
+            .clamp(DEFAULT_BUFFER_MS, max_auto_ms);
+        crate::adaptive::record_target_hint(&device.id, learned, Instant::now());
+    }
     metrics.flush(Instant::now(), capture, trace);
     let phase = match &result {
         _ if stop.load(Ordering::Relaxed) => Phase::Stopped,
@@ -903,19 +1547,24 @@ fn run_session(
         Err(_) => Phase::TransportDisconnected,
     };
     trace.event(phase, None);
-    statistics.timing = receiver.timing_count.load(Ordering::Relaxed);
+    statistics.timing = receiver.timing_health.count();
     log.write(format!(
         "AirPlay transport: {statistics:?}, capture={:?}",
         capture.map(Capture::counters)
     ));
     // Stop feedback and tear down this RTSP session while its event and timing channels still exist.
-    drop(receiver.feedback);
+    receiver.feedback.request_stop();
+    let _ = receiver
+        .feedback
+        .join_bounded(TEARDOWN_TIMEOUT + Duration::from_millis(500));
+    receiver.events.request_stop();
+    receiver.timing.request_stop();
     result.map(|()| statistics)
 }
 
 struct Metrics {
     start: Instant,
-    last_capture: (u64, u64, u64, u64),
+    last_capture: CaptureCounters,
     window: Window,
 }
 
@@ -923,11 +1572,14 @@ impl Metrics {
     fn new(capture: Option<&Capture>, buffer: &SendBuffer) -> Self {
         Self {
             start: Instant::now(),
-            last_capture: capture.map(Capture::counters).unwrap_or_default(),
+            last_capture: capture.map(Capture::detailed_counters).unwrap_or_default(),
             window: Window {
                 start_ms: diagnostics::utc_ms(),
                 buffer_actual_ms: buffer.actual_ms(),
                 buffer_target_ms: buffer.buffer_ms(buffer.target_lag),
+                buffer_saturated: buffer.is_saturated(),
+                buffer_converge_eta_ms: buffer.converge_eta_ms(),
+                rtt_probes_missing: buffer.probes_missing(),
                 ..Window::default()
             },
         }
@@ -941,15 +1593,30 @@ impl Metrics {
         if !trace.enabled() {
             return;
         }
-        let current = capture.map(Capture::counters).unwrap_or_default();
+        let current = capture.map(Capture::detailed_counters).unwrap_or_default();
         self.window.duration_ms = (now - self.start).as_millis() as u64;
-        self.window.capture_frames = current.0 - self.last_capture.0;
-        self.window.queue_dropped_frames = current.2 - self.last_capture.2;
-        self.window.capture_discontinuities = current.3 - self.last_capture.3;
+        self.window.capture_frames = current.captured.saturating_sub(self.last_capture.captured);
+        self.window.queue_dropped_frames =
+            current.dropped.saturating_sub(self.last_capture.dropped);
+        self.window.capture_discontinuities = current
+            .discontinuities
+            .saturating_sub(self.last_capture.discontinuities);
+        self.window.capture_silent_packets = current
+            .silent_packets
+            .saturating_sub(self.last_capture.silent_packets);
+        self.window.capture_wait_errors = current
+            .wait_errors
+            .saturating_sub(self.last_capture.wait_errors);
+        self.window.capture_stale_clears = current
+            .stale_clears
+            .saturating_sub(self.last_capture.stale_clears);
         let next = Window {
             start_ms: diagnostics::utc_ms(),
             buffer_actual_ms: self.window.buffer_actual_ms,
             buffer_target_ms: self.window.buffer_target_ms,
+            buffer_saturated: self.window.buffer_saturated,
+            buffer_converge_eta_ms: self.window.buffer_converge_eta_ms,
+            rtt_probes_missing: self.window.rtt_probes_missing,
             ..Window::default()
         };
         trace.window(std::mem::replace(&mut self.window, next));
@@ -958,6 +1625,7 @@ impl Metrics {
     }
 
     fn capture_packet(&mut self, read: FrameRead, nonzero: bool, startup: bool, at: u64) {
+        self.window.lock_max_us = self.window.lock_max_us.max(read.lock_us);
         let Window {
             queue_min_frames,
             queue_max_frames,
@@ -967,14 +1635,15 @@ impl Metrics {
             Some(queue_min_frames.map_or(read.available, |min| min.min(read.available)));
         *queue_max_frames =
             Some(queue_max_frames.map_or(read.available, |max| max.max(read.available)));
-        match (read.padded, startup, nonzero) {
-            (true, true, _) => self.window.startup_padding_packets += 1,
-            (true, false, _) => {
+        match (read.padded, read.idle, startup, nonzero) {
+            (true, _, true, _) => self.window.startup_padding_packets += 1,
+            (true, true, false, _) => self.window.idle_padding_packets += 1,
+            (true, false, false, _) => {
                 self.window.padding_packets += 1;
                 self.window.first_padding_ms.get_or_insert(at);
             }
-            (false, _, false) => self.window.silent_capture_packets += 1,
-            (false, _, true) => self.window.nonzero_capture_packets += 1,
+            (false, _, _, false) => self.window.silent_capture_packets += 1,
+            (false, _, _, true) => self.window.nonzero_capture_packets += 1,
         }
     }
 }
@@ -982,7 +1651,7 @@ impl Metrics {
 impl Receiver {
     fn pump(
         &mut self,
-        mut buffer: SendBuffer,
+        buffer: &mut SendBuffer,
         capture: Option<&Capture>,
         runtime: Runtime<'_>,
         stats: &mut Stats,
@@ -996,20 +1665,29 @@ impl Receiver {
         let origin = Instant::now();
         let mut frame = 0_u64;
         let mut next_sync = origin;
+        let mut sync_first = true;
+        let mut timing_stale_warned = false;
         let mut tone_start = None;
         let mut last_tone_sent: Option<Instant> = None;
         let mut pcm = [0; PCM_BYTES];
+        let mut packet_buf = [0; PACKET_BYTES];
         let mut next_report = origin + Duration::from_secs(30);
         let mut next_adjust = origin + Duration::from_secs(1);
         let mut late = Duration::ZERO;
+        let mut catchup_burst = 0_usize;
         let automatic = buffer.automatic.is_some();
         let mut shown = buffer.actual_ms();
+        let log_started = Instant::now();
         log.write(format!(
             "AirPlay scheduler: declared={DECLARED_MS} ms, network buffer={shown} ms, send lag={:.2} ms, automatic={automatic}, timer_1ms={}, realtime={}",
             buffer.sample_at(0).as_secs_f64() * 1_000.0,
             _timer.active(),
             _realtime.mode_label(),
         ));
+        metrics.window.log_max_us = metrics
+            .window
+            .log_max_us
+            .max(log_started.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
         while !stop.load(Ordering::Relaxed) {
             self.check()?;
             let now = Instant::now();
@@ -1017,29 +1695,38 @@ impl Receiver {
                 metrics.flush(now, capture, trace);
             }
             let elapsed = now.duration_since(origin);
-            if elapsed > Duration::from_secs(8) && self.timing_count.load(Ordering::Relaxed) == 0 {
+            if elapsed > Duration::from_secs(8) && self.timing_health.count() == 0 {
                 bail!("receiver accepted RTSP but did not request NTP timing");
+            }
+            if let Some(silence) = self.timing_health.silence_duration(now, self.clock) {
+                if silence >= TIMING_STALE_WARN && !timing_stale_warned {
+                    timing_stale_warned = true;
+                    let t = Instant::now();
+                    log.write(format!(
+                        "AirPlay NTP timing stale: no valid probe for {} s",
+                        silence.as_secs()
+                    ));
+                    metrics.window.log_max_us = metrics
+                        .window
+                        .log_max_us
+                        .max(t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+                } else if silence < TIMING_STALE_WARN / 2 && timing_stale_warned {
+                    timing_stale_warned = false;
+                    log.write("AirPlay NTP timing probes resumed");
+                }
             }
             if now >= next_sync {
                 let due = (elapsed.as_nanos() * u128::from(RATE) / 1_000_000_000) as u32;
                 if send_datagram(
                     &self.control,
-                    &sync_packet(stats.sync == 0, due, self.clock.ntp(now)),
+                    &sync_packet(sync_first, due, self.clock.ntp(now)),
                 )? {
                     stats.sync += 1;
+                    sync_first = false;
                     next_sync = now + Duration::from_secs(1);
                 } else {
                     next_sync = now + Duration::from_millis(5);
                 }
-            }
-            let at = metrics.at(now);
-            let (requested, resent) = self.rtp.resend(&self.control, &mut metrics.window, at)?;
-            stats.requested += requested;
-            stats.resent += resent;
-            if let Some(adaptive) = &mut buffer.automatic
-                && requested != 0
-            {
-                adaptive.resend(Instant::now(), requested);
             }
             let now = Instant::now();
             let elapsed = now - origin;
@@ -1049,9 +1736,17 @@ impl Receiver {
                 late = late.max(elapsed.saturating_sub(pre_adjust_sample_at));
                 if now >= next_adjust {
                     if let Some(target) = buffer.update(now, late, &mut metrics.window) {
+                        let t = Instant::now();
                         log.write(format!(
-                            "AirPlay automatic network buffer target={target} ms"
+                            "AirPlay automatic network buffer target={target} ms (actual={} ms, saturated={}, eta={} ms)",
+                            buffer.actual_ms(),
+                            buffer.is_saturated(),
+                            buffer.converge_eta_ms(),
                         ));
+                        metrics.window.log_max_us = metrics
+                            .window
+                            .log_max_us
+                            .max(t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
                     }
                     late = Duration::ZERO;
                     next_adjust = now + Duration::from_secs(1);
@@ -1064,28 +1759,107 @@ impl Receiver {
                     }
                     metrics.window.buffer_actual_ms = actual;
                     metrics.window.buffer_target_ms = buffer.buffer_ms(buffer.target_lag);
+                    metrics.window.buffer_saturated = buffer.is_saturated();
+                    metrics.window.buffer_converge_eta_ms = buffer.converge_eta_ms();
+                    metrics.window.rtt_probes_missing = buffer.probes_missing();
                 }
             }
             let due_frames = (elapsed.as_nanos() * u128::from(RATE) / 1_000_000_000)
                 .saturating_sub(u128::from(buffer.lag_frames));
-            // Allow smooth automatic recovery, skipping only for prolonged stalls.
-            let skip_threshold = if automatic { 2 * RATE } else { RATE / 10 };
-            if due_frames.saturating_sub(u128::from(frame)) > u128::from(skip_threshold) {
-                let next = due_frames as u64 / FRAMES as u64 * FRAMES as u64;
-                let missed = (next - frame) / FRAMES as u64;
-                stats.missed += missed;
-                metrics.window.skipped_packets += missed;
-                frame = next;
+            let behind_frames = due_frames
+                .saturating_sub(u128::from(frame))
+                .min(u128::from(u64::MAX)) as u64;
+            let retained_pcm = capture.map(|cap| cap.available_frames() as u64);
+            let stall_action = classify_stall(
+                behind_frames,
+                buffer.usable_render_slack_frames(),
+                retained_pcm,
+            );
+            if stall_action == StallAction::Reanchor {
+                // Service any pre-stall control NACKs before clearing the old epoch and sending FLUSH.
+                let pre_resend = self
+                    .rtp
+                    .resend(&self.control, &mut metrics.window, at, now)?;
+                stats.requested += pre_resend.requested_raw;
+                stats.resent += pre_resend.sent;
+                let schedule_us = elapsed
+                    .saturating_sub(pre_adjust_sample_at)
+                    .as_micros()
+                    .min(u128::from(u32::MAX)) as u32;
+                metrics.window.schedule_max_us = metrics.window.schedule_max_us.max(schedule_us);
+                if schedule_us >= 8_000 {
+                    metrics.window.late_packets += 1;
+                    metrics.window.first_late_ms.get_or_insert(at);
+                }
+                let next = (due_frames as u64 / FRAMES as u64) * FRAMES as u64;
+                let missed = next.saturating_sub(frame) / FRAMES as u64;
+                if missed > 0 {
+                    stats.missed += missed;
+                    metrics.window.skipped_packets += missed;
+                    frame = next;
+                }
+                metrics.window.reanchor_count += 1;
+                if let Some(cap) = capture {
+                    cap.reprime_after_gap(&mut framer);
+                }
+                self.rtp.reset_epoch_preserve_nonce();
+                let new_rtptime = rtp_timestamp(frame);
+                self.flush_receiver(self.rtp.sequence, new_rtptime)?;
+                let reanchor_now = Instant::now();
+                let reanchor_elapsed = reanchor_now.duration_since(origin);
+                let due = (reanchor_elapsed.as_nanos() * u128::from(RATE) / 1_000_000_000) as u32;
+                if send_datagram(
+                    &self.control,
+                    &sync_packet(true, due, self.clock.ntp(reanchor_now)),
+                )? {
+                    stats.sync += 1;
+                    sync_first = false;
+                    next_sync = reanchor_now + Duration::from_secs(1);
+                } else {
+                    sync_first = true;
+                    next_sync = reanchor_now + Duration::from_millis(5);
+                }
+                let t = Instant::now();
+                log.write(format!(
+                    "AirPlay stall re-anchor: skipped={missed} packets, behind={} ms, rtptime={new_rtptime}, seq={}",
+                    behind_frames * 1_000 / u64::from(RATE),
+                    self.rtp.sequence
+                ));
+                metrics.window.log_max_us = metrics
+                    .window
+                    .log_max_us
+                    .max(t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+                catchup_burst = 0;
+                continue;
             }
             let lag_delta = buffer.next_lag_delta(capture.map(Capture::available_frames));
             let sample_at = buffer.sample_at_with_delta(frame, lag_delta);
             if elapsed < sample_at {
-                thread::sleep((sample_at - elapsed).min(Duration::from_millis(5)));
+                catchup_burst = 0;
+                // Service retransmissions during idle wait before sleeping so audio sends keep top priority.
+                let resend_now = Instant::now();
+                let resend_at = metrics.at(resend_now);
+                let resend =
+                    self.rtp
+                        .resend(&self.control, &mut metrics.window, resend_at, resend_now)?;
+                stats.requested += resend.requested_raw;
+                stats.resent += resend.sent;
+                if let Some(adaptive) = &mut buffer.automatic
+                    && resend.live_demand != 0
+                {
+                    adaptive.resend(resend_now, resend.live_demand);
+                }
+                let after_resend = Instant::now();
+                let remaining = sample_at.saturating_sub(after_resend.duration_since(origin));
+                if !remaining.is_zero() {
+                    thread::sleep(remaining.min(Duration::from_millis(5)));
+                }
                 continue;
             }
             buffer.apply_lag_delta(lag_delta);
             if lag_delta != 0 {
                 metrics.window.buffer_actual_ms = buffer.actual_ms();
+                metrics.window.buffer_converge_eta_ms = buffer.converge_eta_ms();
             }
             let read = match capture {
                 Some(capture) => Some(
@@ -1099,13 +1873,13 @@ impl Receiver {
                         ensure!(
                             elapsed < QUIET_READY_TIMEOUT,
                             "quiet tone was not sent: clock/audio warm-up timed out ({} timing replies, {} sync packets, {} silent packets)",
-                            self.timing_count.load(Ordering::Relaxed),
+                            self.timing_health.count(),
                             stats.sync,
                             stats.sent
                         );
                         if stats.sync >= 2
                             && stats.sent * FRAMES as u64 >= QUIET_LEAD_FRAMES
-                            && self.timing_count.load(Ordering::Relaxed) != 0
+                            && self.timing_health.count() != 0
                         {
                             tone_start = Some(frame);
                             log.write(format!("AirPlay quiet tone started after {} silent packets and {} sync packets; 880 Hz, 1500 ms, peak -30 dBFS", stats.sent, stats.sync));
@@ -1130,15 +1904,24 @@ impl Receiver {
                 }
             };
             let timestamp = rtp_timestamp(frame);
-            let packet = self.rtp.packet(timestamp, &pcm)?;
-            let submit = trace.enabled().then(Instant::now);
-            let sent = send_datagram(&self.audio, &packet);
+            let encode_now = Instant::now();
+            let render_deadline = buffer.render_deadline(origin, frame);
+            self.rtp.encode_into(
+                timestamp,
+                &pcm,
+                encode_now,
+                render_deadline,
+                &mut packet_buf,
+            )?;
+            let before_send = Instant::now();
+            let sent = send_datagram(&self.audio, &packet_buf);
+            let after_send = Instant::now();
             let nonzero = pcm.iter().any(|byte| *byte != 0);
             if let Some(read) = read {
                 metrics.capture_packet(read, nonzero, elapsed < Duration::from_secs(1), at);
             }
             let window = &mut metrics.window;
-            if let Some(submit) = submit {
+            if trace.enabled() {
                 let deadline = pre_adjust_sample_at
                     + Duration::from_nanos(
                         u64::from(lag_delta.max(0) as u32) * 1_000_000_000 / u64::from(RATE),
@@ -1147,12 +1930,21 @@ impl Receiver {
                     .saturating_sub(deadline)
                     .as_micros()
                     .min(u128::from(u32::MAX)) as u32;
-                let submit_us = (submit - origin)
+                let submit_us = (before_send - origin)
                     .saturating_sub(deadline)
+                    .as_micros()
+                    .min(u128::from(u32::MAX)) as u32;
+                let post_send_us = (after_send - origin)
+                    .saturating_sub(deadline)
+                    .as_micros()
+                    .min(u128::from(u32::MAX)) as u32;
+                let send_us = (after_send - before_send)
                     .as_micros()
                     .min(u128::from(u32::MAX)) as u32;
                 window.schedule_max_us = window.schedule_max_us.max(schedule_us);
                 window.submit_max_us = window.submit_max_us.max(submit_us);
+                window.post_send_max_us = window.post_send_max_us.max(post_send_us);
+                window.send_max_us = window.send_max_us.max(send_us);
                 if schedule_us >= 8_000 {
                     window.late_packets += 1;
                     window.first_late_ms.get_or_insert(at);
@@ -1169,7 +1961,7 @@ impl Receiver {
                     if nonzero {
                         stats.nonzero += 1;
                         if capture.is_none() {
-                            last_tone_sent = Some(Instant::now());
+                            last_tone_sent = Some(after_send);
                         }
                     }
                 }
@@ -1180,13 +1972,57 @@ impl Receiver {
                 }
             }
             frame += FRAMES as u64;
-            if now >= next_report {
-                stats.timing = self.timing_count.load(Ordering::Relaxed);
+            if stall_action == StallAction::CatchUpBounded {
+                catchup_burst += 1;
+                if catchup_burst >= MAX_CATCHUP_PACKETS_PER_TICK {
+                    // Cap catch-up burst per tick so retransmits/sync/stop get serviced promptly.
+                    catchup_burst = 0;
+                    let resend_now = Instant::now();
+                    let resend_at = metrics.at(resend_now);
+                    let resend = self.rtp.resend(
+                        &self.control,
+                        &mut metrics.window,
+                        resend_at,
+                        resend_now,
+                    )?;
+                    stats.requested += resend.requested_raw;
+                    stats.resent += resend.sent;
+                    if let Some(adaptive) = &mut buffer.automatic
+                        && resend.live_demand != 0
+                    {
+                        adaptive.resend(resend_now, resend.live_demand);
+                    }
+                }
+            } else {
+                catchup_burst = 0;
+                // Service bounded retransmissions after sending the due audio packet.
+                let resend_now = Instant::now();
+                let resend_at = metrics.at(resend_now);
+                let resend =
+                    self.rtp
+                        .resend(&self.control, &mut metrics.window, resend_at, resend_now)?;
+                stats.requested += resend.requested_raw;
+                stats.resent += resend.sent;
+                if let Some(adaptive) = &mut buffer.automatic
+                    && resend.live_demand != 0
+                {
+                    adaptive.resend(resend_now, resend.live_demand);
+                }
+            }
+            // Refresh clock after packet/resend work before heartbeat checks.
+            let post_work = Instant::now();
+            if post_work >= next_report {
+                stats.timing = self.timing_health.count();
+                let t = Instant::now();
                 log.write(format!(
                     "AirPlay transport heartbeat: {stats:?}, capture={:?}",
                     capture.map(Capture::counters)
                 ));
-                next_report = now + Duration::from_secs(30);
+                metrics.window.log_max_us = metrics
+                    .window
+                    .log_max_us
+                    .max(t.elapsed().as_micros().min(u128::from(u32::MAX)) as u32);
+                next_report = post_work + Duration::from_secs(30);
             }
         }
         Ok(())
@@ -1320,17 +2156,39 @@ mod tests {
         let start_seq = u16::MAX.wrapping_sub(15);
         rtp.sequence = start_seq;
 
+        let base = Instant::now();
         // Send 560 packets (~4.47 seconds) so the earliest packets sit >4 seconds in the past
         // (well past the legacy 256-packet / 2.04-second eviction cliff) and wrap u16::MAX -> 0.
         let mut generated = Vec::with_capacity(560);
         for index in 0..560_u32 {
             let seq = start_seq.wrapping_add(index as u16);
-            let packet = rtp.packet(index * FRAMES as u32, &[(index & 0xff) as u8; PCM_BYTES])?;
+            let sent_at = base + Duration::from_millis(u64::from(index) * 8);
+            let deadline = sent_at + Duration::from_secs(10);
+            let packet = rtp.packet_at(
+                index * FRAMES as u32,
+                &[(index & 0xff) as u8; PCM_BYTES],
+                sent_at,
+                deadline,
+            )?;
             generated.push((seq, packet));
         }
 
         let sender_control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
         let receiver_control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SOL_SOCKET, setsockopt};
+            let receive_bytes = 512 * 1024_i32;
+            unsafe {
+                setsockopt(
+                    receiver_control.as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    (&raw const receive_bytes).cast(),
+                    size_of_val(&receive_bytes) as i32,
+                );
+            }
+        }
         sender_control.connect(receiver_control.local_addr()?)?;
         sender_control.set_nonblocking(true)?;
         receiver_control.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -1344,9 +2202,10 @@ mod tests {
             )?;
         }
         let mut window = Window::default();
-        let (requested, sent) = rtp.resend(&sender_control, &mut window, 1_000)?;
-        assert_eq!(requested, 30);
-        assert_eq!(sent, 30);
+        let t1 = base + Duration::from_secs(5);
+        let outcome = rtp.resend(&sender_control, &mut window, 1_000, t1)?;
+        assert_eq!(outcome.requested_raw, 30);
+        assert_eq!(outcome.sent, 30);
         assert_eq!(window.resend_requests, 30);
         assert_eq!(window.resend_requested_packets, 30);
         assert_eq!(window.resend_sent, 30);
@@ -1368,9 +2227,10 @@ mod tests {
             sender_control.local_addr()?,
         )?;
         let mut burst_window = Window::default();
-        let (requested, sent) = rtp.resend(&sender_control, &mut burst_window, 2_000)?;
-        assert_eq!(requested, 30);
-        assert_eq!(sent, 30);
+        let t2 = base + Duration::from_secs(6);
+        let outcome = rtp.resend(&sender_control, &mut burst_window, 2_000, t2)?;
+        assert_eq!(outcome.requested_raw, 30);
+        assert_eq!(outcome.sent, 30);
         assert_eq!(burst_window.resend_requests, 1);
         assert_eq!(burst_window.resend_requested_packets, 30);
         assert_eq!(burst_window.resend_sent, 30);
@@ -1444,6 +2304,416 @@ mod tests {
         assert!(
             min_available >= GROW_FLOOR,
             "capture queue dipped below safe floor during ramp-up (min_available={min_available}, floor={GROW_FLOOR})"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn retransmit_enforces_strict_127_plus_128_packet_budget_and_carries_over() -> Result<()> {
+        use std::net::Ipv4Addr;
+
+        let key = ChaCha20Poly1305::new((&[11; 32]).into());
+        let mut rtp = Rtp::new(key, 101)?;
+        let start_seq = u16::MAX.wrapping_sub(100);
+        rtp.sequence = start_seq;
+        let base = Instant::now();
+        let mut generated = Vec::with_capacity(300);
+        for index in 0..300_u32 {
+            let seq = start_seq.wrapping_add(index as u16);
+            let sent_at = base + Duration::from_millis(u64::from(index) * 8);
+            let deadline = sent_at + Duration::from_secs(10);
+            let packet = rtp.packet_at(
+                index * FRAMES as u32,
+                &[(index & 0xff) as u8; PCM_BYTES],
+                sent_at,
+                deadline,
+            )?;
+            generated.push((seq, packet));
+        }
+
+        let sender_control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let receiver_control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SOL_SOCKET, setsockopt};
+            let receive_bytes = 512 * 1024_i32;
+            unsafe {
+                setsockopt(
+                    receiver_control.as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    (&raw const receive_bytes).cast(),
+                    size_of_val(&receive_bytes) as i32,
+                );
+            }
+        }
+        sender_control.connect(receiver_control.local_addr()?)?;
+        sender_control.set_nonblocking(true)?;
+        receiver_control.set_nonblocking(true)?;
+
+        // Enqueue 127 + 128 = 255 packets in a single poll: strict budget 128 must NEVER send 255.
+        let s1 = start_seq.to_be_bytes();
+        let s2 = start_seq.wrapping_add(127).to_be_bytes();
+        receiver_control.send_to(
+            &[0x80, 0xd5, 0, 1, s1[0], s1[1], 0, 127],
+            sender_control.local_addr()?,
+        )?;
+        receiver_control.send_to(
+            &[0x80, 0xd5, 0, 1, s2[0], s2[1], 0, 128],
+            sender_control.local_addr()?,
+        )?;
+
+        let mut window = Window::default();
+        let poll1_now = base + Duration::from_secs(3);
+        let first = rtp.resend_bounded(
+            &sender_control,
+            &mut window,
+            1_000,
+            poll1_now,
+            128,
+            Duration::from_secs(1),
+        )?;
+        assert_eq!(first.requested_raw, 255);
+        assert_eq!(
+            first.sent, 128,
+            "single poll must strictly honor 128-packet budget"
+        );
+        assert_eq!(
+            window.resend_deferred, 127,
+            "remaining 127 packets must carry over"
+        );
+
+        // Drain poll 1 datagrams.
+        let mut received_seqs = std::collections::HashSet::new();
+        let mut buf = [0; PACKET_BYTES + 4];
+        while let Ok(size) = receiver_control.recv(&mut buf) {
+            assert_eq!(size, PACKET_BYTES + 4);
+            assert_eq!(&buf[..2], &[0x80, 0xd6]);
+            let seq = u16::from_be_bytes([buf[2], buf[3]]);
+            let expected = generated.iter().find(|(s, _)| *s == seq).unwrap();
+            assert_eq!(&buf[4..], &expected.1);
+            received_seqs.insert(seq);
+        }
+        assert_eq!(received_seqs.len(), 128);
+
+        // Poll 2 carries over and completes the remaining 127 packets cleanly.
+        let second = rtp.resend_bounded(
+            &sender_control,
+            &mut window,
+            1_010,
+            poll1_now + Duration::from_millis(8),
+            128,
+            Duration::from_secs(1),
+        )?;
+        assert_eq!(second.requested_raw, 0);
+        assert_eq!(second.sent, 127);
+        while let Ok(size) = receiver_control.recv(&mut buf) {
+            assert_eq!(size, PACKET_BYTES + 4);
+            let seq = u16::from_be_bytes([buf[2], buf[3]]);
+            received_seqs.insert(seq);
+        }
+        assert_eq!(received_seqs.len(), 255);
+        Ok(())
+    }
+
+    #[test]
+    fn retransmit_coalesces_duplicates_prioritizes_live_and_classifies_stale_future_evicted()
+    -> Result<()> {
+        use std::net::Ipv4Addr;
+
+        let key = ChaCha20Poly1305::new((&[17; 32]).into());
+        let mut rtp = Rtp::new(key, 202)?;
+        let start_seq = 1_000_u16;
+        rtp.sequence = start_seq;
+        let base = Instant::now();
+
+        // Packet 0 is stale by poll_now (deadline = base + 100 ms); packet 1 is live (deadline = base + 500 ms).
+        let stale_seq = start_seq;
+        let live_seq = start_seq.wrapping_add(1);
+        let _p0 = rtp.packet_at(0, &[1; PCM_BYTES], base, base + Duration::from_millis(100))?;
+        let _p1 = rtp.packet_at(
+            FRAMES as u32,
+            &[2; PCM_BYTES],
+            base + Duration::from_millis(8),
+            base + Duration::from_millis(500),
+        )?;
+
+        let sender_control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let receiver_control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SOL_SOCKET, setsockopt};
+            let receive_bytes = 512 * 1024_i32;
+            unsafe {
+                setsockopt(
+                    receiver_control.as_raw_socket() as usize,
+                    SOL_SOCKET,
+                    SO_RCVBUF,
+                    (&raw const receive_bytes).cast(),
+                    size_of_val(&receive_bytes) as i32,
+                );
+            }
+        }
+        sender_control.connect(receiver_control.local_addr()?)?;
+        sender_control.set_nonblocking(true)?;
+        receiver_control.set_read_timeout(Some(Duration::from_secs(1)))?;
+
+        // Request stale packet first, then 4 duplicate singleton NACKs for live packet, plus 1 future and 1 evicted.
+        let send_nack = |seq: u16| -> Result<()> {
+            let [hi, lo] = seq.to_be_bytes();
+            receiver_control.send_to(
+                &[0x80, 0xd5, 0, 1, hi, lo, 0, 1],
+                sender_control.local_addr()?,
+            )?;
+            Ok(())
+        };
+        send_nack(stale_seq)?;
+        for _ in 0..4 {
+            send_nack(live_seq)?;
+        }
+        send_nack(live_seq.wrapping_add(5))?; // future
+        send_nack(stale_seq.wrapping_sub(2_000))?; // evicted
+
+        let mut window = Window::default();
+        let poll_now = base + Duration::from_millis(250);
+        let outcome = rtp.resend_bounded(
+            &sender_control,
+            &mut window,
+            5_000,
+            poll_now,
+            64,
+            Duration::from_secs(1),
+        )?;
+        assert_eq!(outcome.requested_raw, 7);
+        assert_eq!(
+            outcome.sent, 2,
+            "only 1 live + 1 stale unique hit should be sent"
+        );
+        assert_eq!(
+            outcome.live_demand, 1,
+            "duplicates, stale, future and evicted must NOT feed adaptive demand"
+        );
+        assert_eq!(window.resend_duplicates, 3);
+        assert_eq!(window.resend_stale, 1);
+        assert_eq!(window.resend_future, 1);
+        assert_eq!(window.resend_evicted, 1);
+        assert_eq!(window.resend_unavailable, 2);
+        assert!(window.resend_min_slack_ms.is_some_and(|s| s < 0));
+
+        // Verify live deadline was transmitted BEFORE stale packet!
+        let mut reply = [0; PACKET_BYTES + 4];
+        receiver_control.recv(&mut reply)?;
+        assert_eq!(u16::from_be_bytes([reply[2], reply[3]]), live_seq);
+        receiver_control.recv(&mut reply)?;
+        assert_eq!(u16::from_be_bytes([reply[2], reply[3]]), stale_seq);
+
+        // Immediate repeat singleton NACK within coalesce window (10 ms later) must be coalesced.
+        send_nack(live_seq)?;
+        let repeat = rtp.resend_bounded(
+            &sender_control,
+            &mut window,
+            5_010,
+            poll_now + Duration::from_millis(10),
+            64,
+            Duration::from_secs(1),
+        )?;
+        assert_eq!(repeat.sent, 0);
+        assert_eq!(window.resend_duplicates, 4);
+        Ok(())
+    }
+
+    #[test]
+    fn stall_recovery_matrix_120_300_500_1900_2100_ms_in_auto_and_manual() {
+        let frames_for_ms = |ms: u64| ms * u64::from(RATE) / 1_000;
+
+        // Auto with 200 ms actual buffer (~192 ms usable render slack) & 150 ms retained PCM:
+        let auto_200 = SendBuffer::new(70, 200, Some(Adaptive::default()), None);
+        let slack_200 = auto_200.usable_render_slack_frames();
+        let pcm_150 = Some(frames_for_ms(150));
+        assert_eq!(
+            classify_stall(frames_for_ms(120), slack_200, pcm_150),
+            StallAction::CatchUpBounded
+        );
+        for ms in [300_u64, 500, 1_900, 2_100] {
+            assert_eq!(
+                classify_stall(frames_for_ms(ms), slack_200, pcm_150),
+                StallAction::Reanchor,
+                "auto 200 ms buffer must re-anchor on {ms} ms stall rather than replaying expired media"
+            );
+        }
+
+        // Auto at initial 60 ms buffer (~52 ms usable slack): even 120 ms stall must re-anchor.
+        let auto_60 = SendBuffer::new(70, 60, Some(Adaptive::default()), None);
+        for ms in [120_u64, 300, 500, 1_900, 2_100] {
+            assert_eq!(
+                classify_stall(
+                    frames_for_ms(ms),
+                    auto_60.usable_render_slack_frames(),
+                    pcm_150
+                ),
+                StallAction::Reanchor
+            );
+        }
+
+        // Manual at 100 ms buffer (~92 ms usable slack): 120/300/500/1900/2100 ms all re-anchor.
+        let manual_100 = SendBuffer::new(70, 100, None, None);
+        for ms in [120_u64, 300, 500, 1_900, 2_100] {
+            assert_eq!(
+                classify_stall(
+                    frames_for_ms(ms),
+                    manual_100.usable_render_slack_frames(),
+                    pcm_150
+                ),
+                StallAction::Reanchor
+            );
+        }
+
+        // Normal <= 1 packet jitter is always OnTime even when capture has 0 frames.
+        assert_eq!(
+            classify_stall(FRAMES as u64, auto_60.usable_render_slack_frames(), Some(0)),
+            StallAction::OnTime
+        );
+    }
+
+    #[test]
+    fn reanchor_preserves_monotonic_nonce_sets_marker_and_clears_preflush_cache() -> Result<()> {
+        let key_bytes = [23_u8; 32];
+        let mut rtp = Rtp::new(ChaCha20Poly1305::new((&key_bytes).into()), 0x11223344)?;
+        rtp.sequence = 500;
+        let p0 = rtp.packet(rtp_timestamp(0), &[0x11; PCM_BYTES])?;
+        let p1 = rtp.packet(rtp_timestamp(FRAMES as u64), &[0x22; PCM_BYTES])?;
+        assert_eq!(u64::from_le_bytes(p0[PACKET_BYTES - 8..].try_into()?), 0);
+        assert_eq!(u64::from_le_bytes(p1[PACKET_BYTES - 8..].try_into()?), 1);
+        assert!(rtp.backlog.get(500).is_some());
+
+        // Re-anchor epoch (simulating FLUSH after irrecoverable stall).
+        rtp.reset_epoch_preserve_nonce();
+        assert!(
+            rtp.backlog.get(500).is_none(),
+            "pre-FLUSH packets must be cleared from backlog"
+        );
+        let new_frame = 22_050_u64;
+        let p2 = rtp.packet(rtp_timestamp(new_frame), &[0x33; PCM_BYTES])?;
+        let p3 = rtp.packet(rtp_timestamp(new_frame + FRAMES as u64), &[0x44; PCM_BYTES])?;
+        // Marker bit restored on first post-FLUSH packet, then cleared on second.
+        assert_eq!(p2[1], 0xe0);
+        assert_eq!(p3[1], 0x60);
+        // Sequence and nonce remain strictly monotonic — NEVER reset nonce with the same key!
+        assert_eq!(u16::from_be_bytes([p2[2], p2[3]]), 502);
+        assert_eq!(u16::from_be_bytes([p3[2], p3[3]]), 503);
+        assert_eq!(u64::from_le_bytes(p2[PACKET_BYTES - 8..].try_into()?), 2);
+        assert_eq!(u64::from_le_bytes(p3[PACKET_BYTES - 8..].try_into()?), 3);
+        Ok(())
+    }
+
+    #[test]
+    fn timing_health_detects_one_probe_then_silence_and_corroborates_feedback_timeout() -> Result<()>
+    {
+        let clock = Clock::new()?;
+        let health = TimingHealth::new();
+        let t0 = clock.epoch;
+        // One NTP probe arrives at t=1s, then complete NTP silence.
+        health.record_probe(t0 + Duration::from_secs(1), clock);
+        assert_eq!(health.count(), 1);
+        assert!(!health.is_stale(
+            t0 + Duration::from_secs(10),
+            clock,
+            TIMING_CORROBORATE_STALE
+        ));
+        assert!(health.is_stale(
+            t0 + Duration::from_secs(20),
+            clock,
+            TIMING_CORROBORATE_STALE
+        ));
+        assert!(health.is_stale(t0 + Duration::from_secs(35), clock, TIMING_STALE_WARN));
+
+        // Feedback timeout while NTP is healthy warns & waits instead of tearing down immediately.
+        assert_eq!(
+            evaluate_feedback_wait(Duration::from_secs(1), false, false),
+            FeedbackDecision::KeepWaiting
+        );
+        assert_eq!(
+            evaluate_feedback_wait(Duration::from_secs(4), false, false),
+            FeedbackDecision::WarnAndWait
+        );
+        assert_eq!(
+            evaluate_feedback_wait(Duration::from_secs(5), true, false),
+            FeedbackDecision::KeepWaiting
+        );
+        // Corroborated by stale NTP -> aborts immediately.
+        assert_eq!(
+            evaluate_feedback_wait(Duration::from_secs(4), true, true),
+            FeedbackDecision::AbortCorroborated
+        );
+        // Sustained feedback silence past abort window -> aborts cleanly.
+        assert_eq!(
+            evaluate_feedback_wait(Duration::from_secs(10), true, false),
+            FeedbackDecision::AbortTimedOut
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn protocol_wire_fixtures_replay_decryption_rollover_and_ntp_clock() -> Result<()> {
+        use chacha20poly1305::aead::{Aead, Payload};
+
+        let key_bytes = [0x5a_u8; 32];
+        let ssrc = 0xdeadbeef_u32;
+        let cipher = ChaCha20Poly1305::new((&key_bytes).into());
+        let mut rtp = Rtp::new(ChaCha20Poly1305::new((&key_bytes).into()), ssrc)?;
+        rtp.sequence = u16::MAX;
+
+        // Verify rollover across u16 seq and u32 timestamp + ChaCha20-Poly1305 AAD/tag/LE-nonce replay decryption.
+        let near_max_frame = u64::from(u32::MAX - DECLARED_FRAMES);
+        let pcm0 = [0x42_u8; PCM_BYTES];
+        let pcm1 = [0x99_u8; PCM_BYTES];
+        let p0 = rtp.packet(rtp_timestamp(near_max_frame), &pcm0)?;
+        let p1 = rtp.packet(rtp_timestamp(near_max_frame + FRAMES as u64), &pcm1)?;
+
+        assert_eq!(&p0[..4], &[0x80, 0xe0, 0xff, 0xff]);
+        assert_eq!(&p1[..4], &[0x80, 0x60, 0x00, 0x00]);
+        assert_eq!(u32::from_be_bytes(p0[4..8].try_into()?), u32::MAX);
+        assert_eq!(
+            u32::from_be_bytes(p1[4..8].try_into()?),
+            (FRAMES as u32) - 1
+        );
+        for (pkt, expected_pcm, expected_nonce) in [(&p0, &pcm0, 0_u64), (&p1, &pcm1, 1_u64)] {
+            assert_eq!(&pkt[8..12], &ssrc.to_be_bytes());
+            assert_eq!(&pkt[PACKET_BYTES - 8..], &expected_nonce.to_le_bytes());
+            let mut d6 = [0u8; PACKET_BYTES + 4];
+            d6[..2].copy_from_slice(&[0x80, 0xd6]);
+            d6[2..4].copy_from_slice(&pkt[2..4]);
+            d6[4..].copy_from_slice(pkt);
+            let inner = &d6[4..];
+            let n = nonce(inner[PACKET_BYTES - 8..].try_into()?);
+            let plain = cipher
+                .decrypt(
+                    (&n).into(),
+                    Payload {
+                        msg: &inner[12..PACKET_BYTES - 8],
+                        aad: &inner[4..12],
+                    },
+                )
+                .map_err(|_| anyhow!("replay D6 decryption failed"))?;
+            assert_eq!(plain.as_slice(), expected_pcm);
+        }
+
+        // Verify NTP 32.32 clock monotonicity and sync packet 90 d4 -> 80 d4 framing.
+        let clock = Clock::new()?;
+        let n0 = clock.ntp(clock.epoch);
+        let n1 = clock.ntp(clock.epoch + Duration::from_millis(500));
+        assert!(n1 > n0);
+        let delta_ticks = n1 - n0;
+        let expected_half_sec = 1_u64 << 31;
+        assert!(delta_ticks.abs_diff(expected_half_sec) <= 8);
+
+        let sync0 = sync_packet(true, 1000, n0);
+        let sync1 = sync_packet(false, 45_100, n1);
+        assert_eq!(&sync0[..4], &[0x90, 0xd4, 0, 7]);
+        assert_eq!(&sync1[..4], &[0x80, 0xd4, 0, 7]);
+        assert_eq!(
+            u32::from_be_bytes(sync0[16..20].try_into()?),
+            1000 + DECLARED_FRAMES
         );
         Ok(())
     }

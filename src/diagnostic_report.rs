@@ -69,26 +69,56 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
     let latest = records
         .iter()
         .rfind(|record| matches!(record.detail, Detail::Mark));
+    let newest_run = records
+        .last()
+        .map(|record| (record.run, record.product_version.clone()));
     let now = utc_ms();
     let context_ms = CONTEXT.as_millis() as u64;
-    let (from, to, label) = match (selection, latest) {
-        (Selection::LatestMark, Some(mark)) => (
-            mark.at_ms.saturating_sub(context_ms),
-            mark.at_ms.saturating_add(context_ms),
-            format!("最近标记 {}（Unix {} ms）", iso(mark.at_ms), mark.at_ms),
-        ),
+    let (from, to, label, stale_mark_note) = match (selection, latest) {
+        (Selection::LatestMark, Some(mark)) => {
+            let note = newest_run.as_ref().and_then(|(latest_run, latest_ver)| {
+                (*latest_run != mark.run).then(|| {
+                    let mark_run_short = &mark.run.simple().to_string()[..8];
+                    let latest_run_short = &latest_run.simple().to_string()[..8];
+                    format!(
+                        "注意：最近标记来自较早运行 {mark_run_short} (v{})，最新已保存运行为 {latest_run_short} (v{})。\n",
+                        mark.product_version.as_deref().unwrap_or("unknown"),
+                        latest_ver.as_deref().unwrap_or("unknown"),
+                    )
+                })
+            });
+            (
+                mark.at_ms.saturating_sub(context_ms),
+                mark.at_ms.saturating_add(context_ms),
+                format!(
+                    "最近标记 {}（Unix {} ms，运行 {} v{}）",
+                    iso(mark.at_ms),
+                    mark.at_ms,
+                    &mark.run.simple().to_string()[..8],
+                    mark.product_version.as_deref().unwrap_or("unknown"),
+                ),
+                note,
+            )
+        }
         (Selection::LatestMark, None) => (
             now.saturating_sub(FALLBACK_MS),
             now,
             "尚无标记，查看最近五分钟的已保存片段".into(),
+            None,
         ),
-        (Selection::Range { from_ms, to_ms }, _) => (from_ms, to_ms, "指定时间窗".into()),
+        (Selection::Range { from_ms, to_ms }, _) => (from_ms, to_ms, "指定时间窗".into(), None),
     };
     let mut output = format!(
-        "SoundBridge 断音诊断\n{label}\n范围 {}  至  {}\n\n",
+        "SoundBridge 断音诊断（工具版本 v{}）\n{label}\n范围 {}  至  {}\n",
+        env!("CARGO_PKG_VERSION"),
         iso(from),
         iso(to)
     );
+    if let Some(note) = stale_mark_note {
+        output.push_str(&note);
+    }
+    output.push('\n');
+    let mut runs_seen: Vec<(String, String)> = Vec::new();
     let mut events = VecDeque::with_capacity(ROW_LIMIT);
     let mut windows = VecDeque::with_capacity(ROW_LIMIT);
     let mut event_count = 0;
@@ -97,10 +127,14 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
     let mut late = 0;
     let mut udp_unsent = 0;
     let mut padding = 0;
+    let mut idle_padding = 0;
     let mut silent = 0;
     let mut resend = 0;
     let mut unavailable = 0;
     let mut reply_unsent = 0;
+    let mut resend_stale = 0;
+    let mut resend_duplicates = 0;
+    let mut reanchors = 0;
     let mut max_lost = 0;
     let mut coverage = Vec::new();
     for record in &records {
@@ -110,6 +144,22 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
         } else {
             ""
         };
+        let in_window_range = match &record.detail {
+            Detail::Window { window } => window.start_ms <= to && at >= from,
+            _ => (from..=to).contains(&at),
+        };
+        if in_window_range {
+            let run_entry = (
+                record.run.simple().to_string()[..8].to_string(),
+                record
+                    .product_version
+                    .clone()
+                    .unwrap_or_else(|| "unknown".into()),
+            );
+            if !runs_seen.contains(&run_entry) {
+                runs_seen.push(run_entry);
+            }
+        }
         let line = match &record.detail {
             Detail::Window { window } if window.start_ms <= to && at >= from => {
                 coverage.push((window.start_ms.max(from), at.min(to)));
@@ -117,20 +167,28 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
                 late += window.late_packets;
                 udp_unsent += window.udp_unsent_packets;
                 padding += window.padding_packets;
+                idle_padding += window.idle_padding_packets;
                 silent += window.silent_capture_packets;
                 resend += window.resend_requested_packets;
                 unavailable += window.resend_unavailable;
                 reply_unsent += window.resend_udp_unsent;
+                resend_stale += window.resend_stale;
+                resend_duplicates += window.resend_duplicates;
+                reanchors += window.reanchor_count;
                 window_count += 1;
                 max_lost = max_lost.max(record.lost_records);
                 let rtt = match (window.rtt_min_us, window.rtt_max_us) {
                     (Some(min), Some(max)) => format!(
-                        "{:.2}–{:.2} ms，极差 {:.2} ms，{} 样本",
+                        "{:.2}–{:.2} ms，极差 {:.2} ms，{} 样本（超时 {}）",
                         ms(min),
                         ms(max),
                         ms(max.saturating_sub(min)),
-                        window.rtt_samples
+                        window.rtt_samples,
+                        window.rtt_timeouts
                     ),
+                    _ if window.rtt_probes_missing => {
+                        format!("缺样（探测缺失/超时 {}）", window.rtt_timeouts)
+                    }
                     _ => "缺样（手动、试音、IPv6 或当前窗口未收到 ICMP 样本）".into(),
                 };
                 let queue = window
@@ -138,37 +196,56 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
                     .zip(window.queue_max_frames)
                     .map_or_else(|| "无采样".into(), |(min, max)| format!("{min}–{max} 帧"));
                 let first = |at: Option<u64>| at.map_or_else(|| "—".into(), iso);
+                let slack = window
+                    .resend_min_slack_ms
+                    .map_or_else(|| "—".into(), |s| format!("{s} ms"));
+                let sat = if window.buffer_saturated {
+                    " · 已饱和"
+                } else {
+                    ""
+                };
                 let line = format!(
                     concat!(
-                        "{} +{:.2}s · 会话 {} / {}{}\n",
-                        "  缓冲实际/目标 {}/{} ms · ICMP RTT {}\n",
-                        "  调度/UDP 提交最大迟到 {:.2}/{:.2} ms · ≥8 ms {} 包（首 {}）· 跳过 {} · UDP 本机接受/未提交 {}/{}\n",
-                        "  采集 {} 帧 · 队列 {} · 丢弃 {} 帧 · WASAPI 不连续 {} 次\n",
-                        "  启动补零 {} · 后续补零 {}（首 {}）· 采集量化全零/非零 {}/{} 包\n",
-                        "  补发 {} 次、请求 {} 包（首 {}）· 已提交 {} · 缓存无包 {} · 本机未提交 {}\n"
+                        "{} +{:.2}s · 会话 {} / {} (v{}){}\n",
+                        "  缓冲实际/目标 {}/{} ms{}（收敛约 {} ms）· ICMP RTT {}\n",
+                        "  调度/提交/发送后最大迟到 {:.2}/{:.2}/{:.2} ms（锁 {:.2} / UDP {:.2} / 日志 {:.2} ms）· ≥8 ms {} 包（首 {}）· 跳过 {} · 重锚 {} · UDP 本机接受/未提交 {}/{}\n",
+                        "  采集 {} 帧 · 队列 {} · 丢弃 {} 帧 · WASAPI 不连续 {} 次 · 等待错误 {} · 清残余 {}\n",
+                        "  启动补零 {} · 后续补零 {}（首 {}）· 空闲补零 {} · 采集量化全零/非零 {}/{} 包\n",
+                        "  补发 {} 次、请求 {} 包（首 {}）· 已提交 {} · 缓存无包 {}（淘汰 {} / 未来 {}）· 重复 {} · 过期 {} · 延迟 {} · 截断 {} · 最大包龄 {:.1} ms · 最小余量 {} · 本机未提交 {}\n"
                     ),
                     iso(window.start_ms),
                     window.duration_ms as f64 / 1_000.0,
                     attempt(record),
                     mode_label(record.mode),
+                    record.product_version.as_deref().unwrap_or("unknown"),
                     trigger,
                     window.buffer_actual_ms,
                     window.buffer_target_ms,
+                    sat,
+                    window.buffer_converge_eta_ms,
                     rtt,
                     ms(window.schedule_max_us),
                     ms(window.submit_max_us),
+                    ms(window.post_send_max_us),
+                    ms(window.lock_max_us),
+                    ms(window.send_max_us),
+                    ms(window.log_max_us),
                     window.late_packets,
                     first(window.first_late_ms),
                     window.skipped_packets,
+                    window.reanchor_count,
                     window.sent_packets,
                     window.udp_unsent_packets,
                     window.capture_frames,
                     queue,
                     window.queue_dropped_frames,
                     window.capture_discontinuities,
+                    window.capture_wait_errors,
+                    window.capture_stale_clears,
                     window.startup_padding_packets,
                     window.padding_packets,
                     first(window.first_padding_ms),
+                    window.idle_padding_packets,
                     window.silent_capture_packets,
                     window.nonzero_capture_packets,
                     window.resend_requests,
@@ -176,6 +253,14 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
                     first(window.first_resend_ms),
                     window.resend_sent,
                     window.resend_unavailable,
+                    window.resend_evicted,
+                    window.resend_future,
+                    window.resend_duplicates,
+                    window.resend_stale,
+                    window.resend_deferred,
+                    window.resend_clipped,
+                    ms(window.resend_max_age_us),
+                    slack,
                     window.resend_udp_unsent
                 );
                 push_row(&mut windows, line);
@@ -184,13 +269,36 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
             Detail::Event { phase, retry_ms } if (from..=to).contains(&at) => {
                 let retry = retry_ms.map_or_else(String::new, |ms| format!("（{ms} ms 后）"));
                 format!(
-                    "{} · {} · 会话 {}{retry}{trigger}",
+                    "{} · {} · 会话 {} (v{}){retry}{trigger}",
                     iso(at),
                     phase_label(*phase),
-                    attempt(record)
+                    attempt(record),
+                    record.product_version.as_deref().unwrap_or("unknown"),
                 )
             }
-            Detail::Mark if (from..=to).contains(&at) => format!("{} · 用户断音标记", iso(at)),
+            Detail::Summary { summary } if (from..=to).contains(&at) => format!(
+                "{} · 摘要({}) · 会话 {} (v{}) · 窗口 {} · 冷却期抑制异常 {} · 迟到 {} · 跳过 {} · 重锚 {} · 补发请求 {}（无包 {} / 过期 {}）· 最大调度/提交 {:.2}/{:.2} ms",
+                iso(at),
+                summary.reason,
+                attempt(record),
+                record.product_version.as_deref().unwrap_or("unknown"),
+                summary.windows,
+                summary.suppressed_anomalies,
+                summary.late_packets,
+                summary.skipped_packets,
+                summary.reanchor_count,
+                summary.resend_requested_packets,
+                summary.resend_unavailable,
+                summary.resend_stale,
+                ms(summary.schedule_max_us),
+                ms(summary.submit_max_us),
+            ),
+            Detail::Mark if (from..=to).contains(&at) => format!(
+                "{} · 用户断音标记 · 运行 {} (v{})",
+                iso(at),
+                &record.run.simple().to_string()[..8],
+                record.product_version.as_deref().unwrap_or("unknown"),
+            ),
             _ => continue,
         };
         max_lost = max_lost.max(record.lost_records);
@@ -204,15 +312,31 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
         covered += end.saturating_sub(start.max(until));
         until = until.max(end);
     }
+    let span_ms = to.saturating_sub(from);
+    let coverage_pct = if span_ms > 0 {
+        (covered as f64 / span_ms as f64) * 100.0
+    } else {
+        0.0
+    };
+    let runs_label = if runs_seen.is_empty() {
+        "无".to_string()
+    } else {
+        runs_seen
+            .iter()
+            .map(|(run, ver)| format!("{run} (v{ver})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
     let _ = writeln!(
         output,
-        "保存了 {window_count} 个有交集的窗口，覆盖 {:.1}/{:.1} 秒。\n\
-         调度迟到 ≥8 ms {late} 包，跳过 {skipped} 包，UDP 本机未提交 {udp_unsent} 包。\n\
-         采集后续补零 {padding} 包，实际采集量化全零 {silent} 包。\n\
-         补发请求 {resend} 包，缓存无包 {unavailable}，本机未提交 {reply_unsent}。\n\
+        "涉及运行/版本：{runs_label}\n\
+         保存了 {window_count} 个有交集的窗口，覆盖 {:.1}/{:.1} 秒（{coverage_pct:.1}%）。\n\
+         调度迟到 ≥8 ms {late} 包，跳过 {skipped} 包，重锚 {reanchors} 次，UDP 本机未提交 {udp_unsent} 包。\n\
+         采集后续补零 {padding} 包，空闲补零 {idle_padding} 包，实际采集量化全零 {silent} 包。\n\
+         补发请求 {resend} 包，重复 {resend_duplicates}，过期 {resend_stale}，缓存无包 {unavailable}，本机未提交 {reply_unsent}。\n\
          计数来自完整窗口，可能包含边界外最多一个窗口的数据。",
         covered as f64 / 1_000.0,
-        to.saturating_sub(from) as f64 / 1_000.0,
+        span_ms as f64 / 1_000.0,
     );
     if max_lost != 0 || malformed != 0 {
         let _ = writeln!(

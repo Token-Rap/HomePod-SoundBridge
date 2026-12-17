@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr::null;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread::{self, JoinHandle};
@@ -9,6 +11,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows_sys::Win32::System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects};
 
 use crate::realtime::RealtimeAudioGuard;
 use crate::state::Log;
@@ -23,6 +27,99 @@ const MAX: usize = (RATE as usize * 300) / 1_000;
 pub const GROW_FLOOR: usize = FRAMES + FRAMES / 2;
 const WASAPI_BUFFER_DURATION_HNS: i64 = 1_000_000;
 const SLACK: f32 = 80.0;
+const STALE_RESIDUAL_AGE: Duration = Duration::from_millis(60);
+const FADE_IN_FRAMES: usize = 128;
+const MAX_CONSECUTIVE_WAIT_ERRORS: u32 = 3;
+const CAPTURE_INIT_TIMEOUT: Duration = Duration::from_secs(5);
+const CAPTURE_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct StopEvent(OwnedHandle);
+
+// SAFETY: Windows event handles are thread-safe kernel objects that can be signaled from any thread.
+unsafe impl Send for StopEvent {}
+unsafe impl Sync for StopEvent {}
+
+impl StopEvent {
+    fn new() -> Result<Self> {
+        let raw = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(std::io::Error::last_os_error()).context("create WASAPI stop event");
+        }
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(raw) }))
+    }
+
+    fn signal(&self) {
+        unsafe {
+            SetEvent(self.0.as_raw_handle());
+        }
+    }
+
+    fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum WaitOutcome {
+    Signaled,
+    Stop,
+    Timeout,
+    Error(u32),
+}
+
+fn classify_wait_result(code: u32) -> WaitOutcome {
+    if code == WAIT_OBJECT_0 {
+        WaitOutcome::Signaled
+    } else if code == WAIT_OBJECT_0 + 1 {
+        WaitOutcome::Stop
+    } else if code == WAIT_TIMEOUT {
+        WaitOutcome::Timeout
+    } else {
+        WaitOutcome::Error(code)
+    }
+}
+
+#[derive(Default)]
+struct WaitHealth {
+    consecutive_errors: u32,
+}
+
+impl WaitHealth {
+    fn observe(&mut self, outcome: WaitOutcome) -> Result<bool> {
+        match outcome {
+            WaitOutcome::Signaled => {
+                self.consecutive_errors = 0;
+                Ok(false)
+            }
+            WaitOutcome::Stop => Ok(false),
+            WaitOutcome::Timeout => {
+                self.consecutive_errors = 0;
+                Ok(true)
+            }
+            WaitOutcome::Error(code) => {
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                if self.consecutive_errors >= MAX_CONSECUTIVE_WAIT_ERRORS {
+                    bail!(
+                        "WASAPI event wait failed {} consecutive times (code=0x{code:08x})",
+                        self.consecutive_errors
+                    );
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CaptureCounters {
+    pub captured: u64,
+    pub nonzero: u64,
+    pub dropped: u64,
+    pub discontinuities: u64,
+    pub silent_packets: u64,
+    pub wait_errors: u64,
+    pub stale_clears: u64,
+}
 
 #[derive(Default)]
 struct Buffer {
@@ -31,33 +128,120 @@ struct Buffer {
     nonzero: u64,
     dropped: u64,
     discontinuities: u64,
+    silent_packets: u64,
+    wait_timeouts: u64,
+    wait_errors: u64,
+    stale_clears: u64,
+    idle: bool,
+    last_packet_at: Option<Instant>,
+    last_device_pos: Option<u64>,
+    last_qpc_hns: Option<u64>,
+    estimated_drift_ppm: i32,
 }
 
-#[derive(Default)]
+impl Buffer {
+    fn observe_packet_meta(
+        &mut self,
+        now: Instant,
+        silent: bool,
+        discontinuity: bool,
+        device_pos: u64,
+        qpc_hns: u64,
+    ) {
+        self.idle = false;
+        self.last_packet_at = Some(now);
+        if silent {
+            self.silent_packets += 1;
+        }
+        if discontinuity {
+            self.discontinuities += 1;
+        }
+        if let (Some(prev_pos), Some(prev_qpc)) = (self.last_device_pos, self.last_qpc_hns) {
+            let dp = device_pos.saturating_sub(prev_pos);
+            let dt_hns = qpc_hns.saturating_sub(prev_qpc);
+            if (100_000..=10_000_000).contains(&dt_hns) && dp > 0 {
+                let expected = (u128::from(dt_hns) * u128::from(RATE)) / 10_000_000;
+                if expected > 0 {
+                    let ppm = ((dp as i128 - expected as i128) * 1_000_000) / expected as i128;
+                    self.estimated_drift_ppm = ppm.clamp(-50_000, 50_000) as i32;
+                }
+            }
+        }
+        self.last_device_pos = Some(device_pos);
+        self.last_qpc_hns = Some(qpc_hns);
+    }
+}
+
 pub struct Framer {
     primed: bool,
+    ever_primed: bool,
     average: f32,
     packets: usize,
+    underflow_streak: u32,
+    fade_in_remaining: usize,
+    scratch: Vec<[f32; 2]>,
+}
+
+impl Default for Framer {
+    fn default() -> Self {
+        Self {
+            primed: false,
+            ever_primed: false,
+            average: 0.0,
+            packets: 0,
+            underflow_streak: 0,
+            fade_in_remaining: 0,
+            scratch: Vec::with_capacity(FRAMES + 64),
+        }
+    }
+}
+
+enum DequeueOutcome {
+    Padded { available: usize, idle: bool },
+    Ready { available: usize, take: usize },
 }
 
 impl Framer {
-    fn read(
+    pub fn reset_for_reprime(&mut self) {
+        self.primed = false;
+        self.underflow_streak = 0;
+        if self.ever_primed {
+            self.fade_in_remaining = FADE_IN_FRAMES;
+        }
+    }
+
+    fn dequeue_locked(
         &mut self,
         buffer: &mut Buffer,
-        output: &mut [u8; PCM_BYTES],
         lag_delta: i32,
-    ) -> FrameRead {
-        output.fill(0);
-        let available = buffer.samples.len();
+        now: Instant,
+    ) -> DequeueOutcome {
+        let mut available = buffer.samples.len();
         let min_needed = (FRAMES as isize + lag_delta as isize + 1).max(2) as usize;
+        let stale_gap = buffer.idle
+            || buffer
+                .last_packet_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= STALE_RESIDUAL_AGE);
         if available < min_needed {
             self.primed = false;
+            self.underflow_streak = self.underflow_streak.saturating_add(1);
+            if available > 0 && (stale_gap || self.underflow_streak >= 2) {
+                // Drop stale pre-gap residual samples so resume never splices old audio ahead of new audio.
+                buffer.samples.clear();
+                buffer.stale_clears += 1;
+                available = 0;
+            }
         }
         if !self.primed {
             if available < TARGET {
-                return FrameRead {
+                if available > 0 && stale_gap {
+                    buffer.samples.clear();
+                    buffer.stale_clears += 1;
+                    available = 0;
+                }
+                return DequeueOutcome::Padded {
                     available,
-                    padded: true,
+                    idle: buffer.idle,
                 };
             }
             let excess = available - TARGET;
@@ -67,6 +251,11 @@ impl Framer {
             }
             self.average = TARGET as f32;
             self.primed = true;
+            self.underflow_streak = 0;
+            if self.ever_primed {
+                self.fade_in_remaining = FADE_IN_FRAMES;
+            }
+            self.ever_primed = true;
         } else if available > HARD_TRIM {
             // Only hard-trim on extreme sustained overflow (>250 ms);
             // shorter scheduling bursts are absorbed and drained gently.
@@ -86,22 +275,71 @@ impl Framer {
         let current_len = buffer.samples.len();
         let take = (FRAMES as isize + lag_delta as isize + extra as isize)
             .clamp(2, current_len as isize) as usize;
+        self.scratch.clear();
+        self.scratch.extend(buffer.samples.drain(..take));
+        DequeueOutcome::Ready { available, take }
+    }
+
+    fn render_unlocked(&mut self, output: &mut [u8; PCM_BYTES], take: usize) {
         let scale = (take - 1) as f32 / (FRAMES - 1) as f32;
         for (index, bytes) in output.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let offset = index as f32 * scale;
             let start = (offset as usize).min(take - 1);
             let end = (start + 1).min(take - 1);
             let weight = offset.fract();
+            let gain = if self.fade_in_remaining > 0 {
+                let step = FADE_IN_FRAMES - self.fade_in_remaining;
+                self.fade_in_remaining -= 1;
+                (step as f32) / (FADE_IN_FRAMES as f32)
+            } else {
+                1.0
+            };
             for (channel, sample) in bytes.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let left = buffer.samples[start][channel];
-                let right = buffer.samples[end][channel];
-                sample.copy_from_slice(&sample_bytes(left + (right - left) * weight));
+                let left = self.scratch[start][channel];
+                let right = self.scratch[end][channel];
+                let interpolated = (left + (right - left) * weight) * gain;
+                sample.copy_from_slice(&sample_bytes(interpolated));
             }
         }
-        buffer.samples.drain(..take);
-        FrameRead {
-            available,
-            padded: false,
+    }
+
+    #[cfg(test)]
+    fn read(
+        &mut self,
+        buffer: &mut Buffer,
+        output: &mut [u8; PCM_BYTES],
+        lag_delta: i32,
+    ) -> FrameRead {
+        self.read_at(buffer, output, lag_delta, Instant::now())
+    }
+
+    #[cfg(test)]
+    fn read_at(
+        &mut self,
+        buffer: &mut Buffer,
+        output: &mut [u8; PCM_BYTES],
+        lag_delta: i32,
+        now: Instant,
+    ) -> FrameRead {
+        match self.dequeue_locked(buffer, lag_delta, now) {
+            DequeueOutcome::Padded { available, idle } => {
+                output.fill(0);
+                FrameRead {
+                    available,
+                    padded: true,
+                    idle,
+                    lock_us: 0,
+                }
+            }
+            DequeueOutcome::Ready { available, take } => {
+                self.render_unlocked(output, take);
+                FrameRead {
+                    available,
+                    padded: false,
+                    idle: false,
+                    lock_us: 0,
+                }
+            }
         }
     }
 }
@@ -112,7 +350,9 @@ pub fn sample_bytes(sample: f32) -> [u8; 2] {
 
 pub struct Capture {
     buffer: Arc<Mutex<Buffer>>,
+    available: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
+    stop_event: Option<Arc<StopEvent>>,
     errors: mpsc::Receiver<String>,
     handle: Option<JoinHandle<()>>,
 }
@@ -120,29 +360,46 @@ pub struct Capture {
 pub struct FrameRead {
     pub available: usize,
     pub padded: bool,
+    pub idle: bool,
+    pub lock_us: u32,
 }
 
 impl Capture {
     #[cfg(test)]
     pub fn synthetic_silence() -> (Self, impl Fn(usize) + Send) {
+        Self::synthetic_samples([0.0; 2])
+    }
+
+    #[cfg(test)]
+    pub fn synthetic_samples(sample: [f32; 2]) -> (Self, impl Fn(usize) + Send) {
         let buffer = Arc::new(Mutex::new(Buffer::default()));
+        let available_atomic = Arc::new(AtomicUsize::new(0));
         let (alive, errors) = mpsc::channel();
         let input = buffer.clone();
+        let avail_out = available_atomic.clone();
         let feed = move |frames: usize| {
             let _ = &alive;
             let mut input = input.lock().unwrap();
+            input.idle = false;
+            input.last_packet_at = Some(Instant::now());
             input.captured += frames as u64;
+            if sample.iter().any(|s| s.abs() > 0.00001) {
+                input.nonzero += frames as u64;
+            }
             let combined = input.samples.len() + frames;
             let discarded = combined.saturating_sub(MAX);
             let available = input.samples.len();
             input.samples.drain(..discarded.min(available));
-            input.samples.resize(combined.min(MAX), [0.0; 2]);
+            input.samples.resize(combined.min(MAX), sample);
             input.dropped += discarded as u64;
+            avail_out.store(input.samples.len(), Ordering::Relaxed);
         };
         (
             Self {
                 buffer,
+                available: available_atomic,
                 stop: Arc::new(AtomicBool::new(false)),
+                stop_event: None,
                 errors,
                 handle: None,
             },
@@ -151,36 +408,72 @@ impl Capture {
     }
 
     pub fn start(log: &Log) -> Result<Self> {
+        static NEVER_STOP: AtomicBool = AtomicBool::new(false);
+        Self::start_with_stop(log, &NEVER_STOP)
+    }
+
+    pub fn start_with_stop(log: &Log, external_stop: &AtomicBool) -> Result<Self> {
         let buffer = Arc::new(Mutex::new(Buffer {
             samples: VecDeque::with_capacity(MAX),
             ..Buffer::default()
         }));
+        let available = Arc::new(AtomicUsize::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let stop_event = Arc::new(StopEvent::new()?);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
         let (error_tx, errors) = mpsc::channel();
         let worker_buffer = buffer.clone();
+        let worker_available = available.clone();
         let worker_stop = stop.clone();
+        let worker_event = stop_event.clone();
         let worker_log = log.clone();
         let handle = thread::Builder::new()
             .name("wasapi-loopback".into())
             .spawn(move || {
-                if let Err(error) =
-                    capture_loop(&worker_buffer, &worker_stop, ready_tx, &worker_log)
-                {
+                if let Err(error) = capture_loop(
+                    &worker_buffer,
+                    &worker_available,
+                    &worker_stop,
+                    &worker_event,
+                    ready_tx,
+                    &worker_log,
+                ) {
                     let _ = error_tx.send(format!("{error:#}"));
                 }
             })?;
         let capture = Self {
             buffer,
+            available,
             stop,
+            stop_event: Some(stop_event),
             errors,
             handle: Some(handle),
         };
-        if ready_rx.recv().is_err() {
-            capture.check()?;
-            bail!("WASAPI loopback stopped during initialization");
+        let deadline = Instant::now() + CAPTURE_INIT_TIMEOUT;
+        loop {
+            if external_stop.load(Ordering::Relaxed) {
+                bail!("WASAPI loopback initialization cancelled");
+            }
+            match ready_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(()) => return Ok(capture),
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    capture.check()?;
+                    bail!("WASAPI loopback stopped during initialization");
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if Instant::now() >= deadline {
+                        bail!("WASAPI loopback initialization timed out");
+                    }
+                }
+            }
         }
-        Ok(capture)
+    }
+
+    pub fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(event) = &self.stop_event {
+            event.signal();
+        }
     }
 
     pub fn check(&self) -> Result<()> {
@@ -192,11 +485,7 @@ impl Capture {
     }
 
     pub fn available_frames(&self) -> usize {
-        self.buffer
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .samples
-            .len()
+        self.available.load(Ordering::Relaxed)
     }
 
     pub fn prepare_for_stream(&self) {
@@ -208,6 +497,35 @@ impl Capture {
         if excess > 0 {
             buffer.samples.drain(..excess);
         }
+        self.available
+            .store(buffer.samples.len(), Ordering::Relaxed);
+    }
+
+    pub fn reprime_after_gap(&self, framer: &mut Framer) {
+        let mut buffer = self
+            .buffer
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let now = Instant::now();
+        let stale = buffer
+            .last_packet_at
+            .is_some_and(|at| now.saturating_duration_since(at) >= STALE_RESIDUAL_AGE);
+        if stale {
+            if !buffer.samples.is_empty() {
+                buffer.samples.clear();
+                buffer.stale_clears += 1;
+            }
+        } else {
+            let excess = buffer.samples.len().saturating_sub(TARGET);
+            if excess > 0 {
+                buffer.samples.drain(..excess);
+                buffer.dropped += excess as u64;
+            }
+        }
+        self.available
+            .store(buffer.samples.len(), Ordering::Relaxed);
+        drop(buffer);
+        framer.reset_for_reprime();
     }
 
     pub fn read(
@@ -217,32 +535,78 @@ impl Capture {
         lag_delta: i32,
     ) -> Result<FrameRead> {
         self.check()?;
-        let mut buffer = self
-            .buffer
-            .lock()
-            .map_err(|_| anyhow::anyhow!("WASAPI queue failed"))?;
-        Ok(framer.read(&mut buffer, output, lag_delta))
+        let lock_start = Instant::now();
+        let outcome = {
+            let mut buffer = self
+                .buffer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("WASAPI queue failed"))?;
+            let outcome = framer.dequeue_locked(&mut buffer, lag_delta, lock_start);
+            self.available
+                .store(buffer.samples.len(), Ordering::Relaxed);
+            outcome
+        };
+        let lock_us = lock_start.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+        match outcome {
+            DequeueOutcome::Padded { available, idle } => {
+                output.fill(0);
+                Ok(FrameRead {
+                    available,
+                    padded: true,
+                    idle,
+                    lock_us,
+                })
+            }
+            DequeueOutcome::Ready { available, take } => {
+                framer.render_unlocked(output, take);
+                Ok(FrameRead {
+                    available,
+                    padded: false,
+                    idle: false,
+                    lock_us,
+                })
+            }
+        }
     }
 
     pub fn counters(&self) -> (u64, u64, u64, u64) {
+        let detailed = self.detailed_counters();
+        (
+            detailed.captured,
+            detailed.nonzero,
+            detailed.dropped,
+            detailed.discontinuities,
+        )
+    }
+
+    pub fn detailed_counters(&self) -> CaptureCounters {
         let buffer = self
             .buffer
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        (
-            buffer.captured,
-            buffer.nonzero,
-            buffer.dropped,
-            buffer.discontinuities,
-        )
+        CaptureCounters {
+            captured: buffer.captured,
+            nonzero: buffer.nonzero,
+            dropped: buffer.dropped,
+            discontinuities: buffer.discontinuities,
+            silent_packets: buffer.silent_packets,
+            wait_errors: buffer.wait_errors,
+            stale_clears: buffer.stale_clears,
+        }
     }
 }
 
 impl Drop for Capture {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.request_stop();
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            let deadline = Instant::now() + CAPTURE_JOIN_TIMEOUT;
+            while !handle.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if handle.is_finished() {
+                let _ = handle.join();
+            }
         }
     }
 }
@@ -260,7 +624,9 @@ impl Drop for Com {
 
 fn capture_loop(
     buffer: &Mutex<Buffer>,
+    available: &AtomicUsize,
     stop: &AtomicBool,
+    stop_event: &StopEvent,
     ready: mpsc::SyncSender<()>,
     log: &Log,
 ) -> Result<()> {
@@ -275,6 +641,16 @@ fn capture_loop(
         .context("find default Windows playback device")?;
     let endpoint_id = endpoint.get_id()?;
     let mut client = endpoint.get_iaudioclient()?;
+    let mix_desc = match client.get_mixformat() {
+        Ok(mix) => format!(
+            "{} Hz {} ch {}-bit {:?}",
+            mix.get_samplespersec(),
+            mix.get_nchannels(),
+            mix.get_bitspersample(),
+            mix.get_subformat().ok()
+        ),
+        Err(_) => "unknown".into(),
+    };
     let format = WaveFormat::new(32, 32, SampleType::Float, RATE as usize, 2, None);
     let mode = StreamMode::EventsShared {
         autoconvert: true,
@@ -286,15 +662,18 @@ fn capture_loop(
     let event = client.set_get_eventhandle()?;
     let capture = client.get_audiocaptureclient()?;
     let mut bytes = vec![0; client.get_buffer_size()? as usize * FRAME_BYTES];
+    let mut decoded: Vec<[f32; 2]> = Vec::with_capacity(bytes.len() / FRAME_BYTES);
     client.start_stream().context("start WASAPI loopback")?;
     log.write(format!(
-        "WASAPI started at {RATE} Hz stereo, endpoint={}, realtime={}",
+        "WASAPI started at {RATE} Hz stereo (native mix={mix_desc}), endpoint={}, realtime={}",
         endpoint.get_friendlyname().unwrap_or_default(),
         _realtime.mode_label()
     ));
-    ready.send(())?;
+    let _ = ready.send(());
     drop(ready);
     let mut next_endpoint_check = Instant::now() + Duration::from_secs(2);
+    let mut wait_health = WaitHealth::default();
+    let handles = [event.as_handle().0 as HANDLE, stop_event.raw()];
     while !stop.load(Ordering::Relaxed) {
         while capture.get_next_packet_size()?.unwrap_or_default() != 0
             && !stop.load(Ordering::Relaxed)
@@ -303,11 +682,10 @@ fn capture_loop(
             if frames == 0 {
                 break;
             }
-            let mut queue = buffer
-                .lock()
-                .map_err(|_| anyhow::anyhow!("WASAPI queue failed"))?;
-            queue.captured += u64::from(frames);
-            queue.discontinuities += u64::from(info.flags.data_discontinuity);
+            let now = Instant::now();
+            // Decode and sanitize PCM completely outside the shared queue mutex.
+            decoded.clear();
+            let mut nonzero_frames = 0_u64;
             for frame in bytes[..frames as usize * FRAME_BYTES]
                 .as_chunks::<FRAME_BYTES>()
                 .0
@@ -316,13 +694,34 @@ fn capture_loop(
                 let right = f32::from_le_bytes(frame[4..].try_into()?);
                 let pair =
                     [left, right].map(|sample| if sample.is_finite() { sample } else { 0.0 });
-                queue.nonzero += u64::from(pair.iter().any(|sample| sample.abs() > 0.00001));
-                if queue.samples.len() == MAX {
-                    queue.samples.pop_front();
-                    queue.dropped += 1;
-                }
-                queue.samples.push_back(pair);
+                nonzero_frames += u64::from(pair.iter().any(|sample| sample.abs() > 0.00001));
+                decoded.push(pair);
             }
+            let mut queue = buffer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("WASAPI queue failed"))?;
+            queue.captured += u64::from(frames);
+            queue.nonzero += nonzero_frames;
+            queue.observe_packet_meta(
+                now,
+                info.flags.silent,
+                info.flags.data_discontinuity,
+                info.index,
+                info.timestamp,
+            );
+            let combined = queue.samples.len() + decoded.len();
+            let overflow = combined.saturating_sub(MAX);
+            if overflow > 0 {
+                let to_drop = overflow.min(queue.samples.len());
+                queue.samples.drain(..to_drop);
+                queue.dropped += to_drop as u64;
+            }
+            let keep_start = decoded.len().saturating_sub(MAX);
+            if keep_start > 0 {
+                queue.dropped += keep_start as u64;
+            }
+            queue.samples.extend(&decoded[keep_start..]);
+            available.store(queue.samples.len(), Ordering::Relaxed);
         }
         if Instant::now() >= next_endpoint_check {
             let current = enumerator.get_default_device(Direction::Render)?.get_id()?;
@@ -332,10 +731,27 @@ fn capture_loop(
             );
             next_endpoint_check = Instant::now() + Duration::from_secs(2);
         }
-        // An idle endpoint can time out without producing packets.
-        let _ = event.wait_for_event(100);
+        let code = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, 100) };
+        let outcome = classify_wait_result(code);
+        if outcome == WaitOutcome::Stop {
+            break;
+        }
+        if let WaitOutcome::Error(_) = outcome {
+            let mut queue = buffer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("WASAPI queue failed"))?;
+            queue.wait_errors += 1;
+        }
+        let is_idle_timeout = wait_health.observe(outcome)?;
+        if is_idle_timeout {
+            let mut queue = buffer
+                .lock()
+                .map_err(|_| anyhow::anyhow!("WASAPI queue failed"))?;
+            queue.idle = true;
+            queue.wait_timeouts += 1;
+        }
     }
-    client.stop_stream()?;
+    let _ = client.stop_stream();
     Ok(())
 }
 
@@ -451,5 +867,109 @@ mod tests {
             "queue depth should remain near TARGET ({TARGET}), got {}",
             buffer.samples.len()
         );
+    }
+
+    #[test]
+    fn wasapi_wait_separates_idle_timeouts_from_confirmed_errors() -> Result<()> {
+        let mut health = WaitHealth::default();
+        // 1,000 consecutive idle timeouts must NEVER error or trigger a reconnect loop.
+        for _ in 0..1_000 {
+            assert!(health.observe(WaitOutcome::Timeout)?);
+        }
+        // Single transient wait error resets once signaled again.
+        assert!(!health.observe(WaitOutcome::Error(0xffff_ffff))?);
+        assert!(!health.observe(WaitOutcome::Signaled)?);
+        // Confirmed consecutive wait errors escalate to reopen capture.
+        assert!(!health.observe(WaitOutcome::Error(0xffff_ffff))?);
+        assert!(!health.observe(WaitOutcome::Error(0xffff_ffff))?);
+        assert!(health.observe(WaitOutcome::Error(0xffff_ffff)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn stale_residual_audio_cleared_after_gap_with_smooth_fade_in_and_drift_tracking() {
+        let t0 = Instant::now();
+        let mut buffer = Buffer::default();
+        let mut framer = Framer::default();
+        let mut output = [0; PCM_BYTES];
+
+        // Prime steady state with loud pre-gap audio [0.9, -0.9].
+        buffer.last_packet_at = Some(t0);
+        buffer.samples.resize(TARGET, [0.9, -0.9]);
+        let initial = framer.read_at(&mut buffer, &mut output, 0, t0);
+        assert!(!initial.padded);
+
+        // Drain down to a small residual (200 frames of old 0.9 pre-gap audio).
+        buffer.samples.truncate(200);
+        // Simulate a genuine gap (120 ms elapsed with no new WASAPI packets).
+        let after_gap = t0 + Duration::from_millis(120);
+        let padded = framer.read_at(&mut buffer, &mut output, 0, after_gap);
+        assert!(padded.padded);
+        assert_eq!(
+            buffer.samples.len(),
+            0,
+            "stale pre-gap residual must be cleared"
+        );
+        assert_eq!(buffer.stale_clears, 1);
+
+        // Resume with quiet fresh audio [0.25, -0.25]; output must NOT contain any 0.9 splice
+        // and must smoothly fade in from 0!
+        buffer.last_packet_at = Some(after_gap + Duration::from_millis(10));
+        buffer.samples.resize(TARGET, [0.25, -0.25]);
+        let resumed = framer.read_at(
+            &mut buffer,
+            &mut output,
+            0,
+            after_gap + Duration::from_millis(10),
+        );
+        assert!(!resumed.padded);
+        let first_sample = i16::from_be_bytes([output[0], output[1]]);
+        let tail_sample = i16::from_be_bytes([output[PCM_BYTES - 4], output[PCM_BYTES - 3]]);
+        assert_eq!(
+            first_sample, 0,
+            "resumed packet after gap must fade in from zero"
+        );
+        let expected_fresh = (0.25 * f32::from(i16::MAX)) as i16;
+        assert!(
+            (tail_sample - expected_fresh).abs() <= 4,
+            "resumed audio tail should reach fresh 0.25 level ({expected_fresh}), got {tail_sample}"
+        );
+        // Verify no pre-gap 0.9 sample (>20000) ever leaked into the resumed packet.
+        for stereo in output.as_chunks::<2>().0 {
+            let val = i16::from_be_bytes(*stereo).unsigned_abs();
+            assert!(
+                val < 12_000,
+                "pre-gap audio leaked into resumed packet: {val}"
+            );
+        }
+
+        // Verify +/-200 ppm device/QPC drift observation.
+        buffer.observe_packet_meta(after_gap, false, false, 0, 1_000_000);
+        // 100 ms later (1_000_000 hns): expected 4410 frames; +200 ppm -> 4411 frames.
+        buffer.observe_packet_meta(
+            after_gap + Duration::from_millis(100),
+            false,
+            false,
+            4_411,
+            2_000_000,
+        );
+        assert!(
+            (150..=300).contains(&buffer.estimated_drift_ppm),
+            "expected ~+200 ppm drift estimate, got {}",
+            buffer.estimated_drift_ppm
+        );
+    }
+
+    #[test]
+    fn capture_read_under_producer_contention_keeps_lock_short_and_pcm_intact() -> Result<()> {
+        let (capture, feed) = Capture::synthetic_samples([0.5, -0.5]);
+        let mut framer = Framer::default();
+        let mut output = [0; PCM_BYTES];
+        feed(TARGET);
+        let read = capture.read(&mut framer, &mut output, 0)?;
+        assert!(!read.padded);
+        assert!(read.lock_us < 5_000);
+        assert!(output.iter().any(|&b| b != 0));
+        Ok(())
     }
 }

@@ -5,8 +5,13 @@ use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr::{null, null_mut};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+    mpsc::{self, SyncSender, TrySendError},
+};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -24,22 +29,97 @@ use crate::diagnostics::{Phase, Trace};
 use crate::pairing::Credentials;
 
 const LOG_LIMIT: u64 = 4 * 1024 * 1024;
+const LOG_QUEUE_LIMIT: usize = 256;
 pub const BUFFER_MS: std::ops::RangeInclusive<u32> = 15..=400;
 pub const DEFAULT_BUFFER_MS: u32 = 60;
 
 #[derive(Clone)]
 pub struct Log(Arc<LogFile>);
 
-struct LogFile {
+struct LogInner {
     path: PathBuf,
     lock: Mutex<()>,
+    dropped: AtomicU64,
+    #[cfg(test)]
+    write_delay: Duration,
+}
+
+enum LogCommand {
+    Write(String),
+    Lifecycle(String, SyncSender<Result<()>>),
+    Flush(SyncSender<Result<()>>),
+}
+
+struct LogFile {
+    inner: Arc<LogInner>,
+    sender: Option<SyncSender<LogCommand>>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for LogFile {
+    fn drop(&mut self) {
+        drop(self.sender.take());
+        if let Some(worker) = self.worker.take() {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            while !worker.is_finished() && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            if worker.is_finished() {
+                let _ = worker.join();
+            }
+        }
+    }
 }
 
 impl Log {
     fn new(path: PathBuf) -> Self {
-        Self(Arc::new(LogFile {
+        Self::with_delay_internal(
+            path,
+            #[cfg(test)]
+            Duration::ZERO,
+        )
+    }
+
+    fn with_delay_internal(path: PathBuf, #[cfg(test)] write_delay: Duration) -> Self {
+        let inner = Arc::new(LogInner {
             path,
             lock: Mutex::new(()),
+            dropped: AtomicU64::new(0),
+            #[cfg(test)]
+            write_delay,
+        });
+        let (sender, receiver) = mpsc::sync_channel::<LogCommand>(LOG_QUEUE_LIMIT);
+        let worker_inner = inner.clone();
+        let worker = thread::Builder::new()
+            .name("soundbridge-log".into())
+            .spawn(move || {
+                while let Ok(command) = receiver.recv() {
+                    let dropped = worker_inner.dropped.swap(0, Ordering::Relaxed);
+                    if dropped != 0 {
+                        let notice = format_log_line(&format!(
+                            "LOG dropped {dropped} normal log line(s) because disk writer queue was full"
+                        ));
+                        let _ = write_formatted_line(&worker_inner, &notice, false, true);
+                    }
+                    match command {
+                        LogCommand::Write(line) => {
+                            let _ = write_formatted_line(&worker_inner, &line, false, true);
+                        }
+                        LogCommand::Lifecycle(line, ack) => {
+                            let res = write_formatted_line(&worker_inner, &line, true, true);
+                            let _ = ack.send(res);
+                        }
+                        LogCommand::Flush(ack) => {
+                            let _ = ack.send(Ok(()));
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self(Arc::new(LogFile {
+            inner,
+            sender: Some(sender),
+            worker,
         }))
     }
 
@@ -48,22 +128,83 @@ impl Log {
         Self::new(path)
     }
 
+    #[cfg(test)]
+    pub fn for_path_with_delay(path: PathBuf, delay: Duration) -> Self {
+        Self::with_delay_internal(path, delay)
+    }
+
+    #[cfg(test)]
+    pub fn dropped_lines(&self) -> u64 {
+        self.0.inner.dropped.load(Ordering::Relaxed)
+    }
+
     pub fn write(&self, message: impl AsRef<str>) {
-        let _ = self.append(message.as_ref(), false);
+        let line = format_log_line(message.as_ref());
+        let Some(sender) = self.0.sender.as_ref() else {
+            return;
+        };
+        if sender.try_send(LogCommand::Write(line)).is_err() {
+            self.0.inner.dropped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn lifecycle(&self, message: impl AsRef<str>) -> Result<()> {
-        self.append(message.as_ref(), true)
+        let line = format_log_line(message.as_ref());
+        let Some(sender) = self.0.sender.as_ref() else {
+            return write_formatted_line(&self.0.inner, &line, true, true);
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut command = LogCommand::Lifecycle(line.clone(), ack_tx);
+        loop {
+            match sender.try_send(command) {
+                Ok(()) => {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if let Ok(result) =
+                        ack_rx.recv_timeout(remaining.max(Duration::from_millis(50)))
+                    {
+                        return result;
+                    }
+                    return write_formatted_line(&self.0.inner, &line, true, true);
+                }
+                Err(TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        return write_formatted_line(&self.0.inner, &line, true, true);
+                    }
+                    command = returned;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(TrySendError::Disconnected(_)) => {
+                    return write_formatted_line(&self.0.inner, &line, true, true);
+                }
+            }
+        }
     }
 
-    fn append(&self, message: &str, durable: bool) -> Result<()> {
-        let _guard = self
-            .0
-            .lock
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        append_log(&self.0.path, message, durable, true)
-            .with_context(|| format!("write diagnostic log {}", self.0.path.display()))
+    pub fn flush(&self) -> Result<()> {
+        let Some(sender) = self.0.sender.as_ref() else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut command = LogCommand::Flush(ack_tx);
+        loop {
+            match sender.try_send(command) {
+                Ok(()) => break,
+                Err(TrySendError::Full(returned)) => {
+                    if Instant::now() >= deadline {
+                        anyhow::bail!("log writer queue remained full during flush");
+                    }
+                    command = returned;
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(TrySendError::Disconnected(_)) => return Ok(()),
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ack_rx
+            .recv_timeout(remaining.max(Duration::from_millis(50)))
+            .map_err(|_| anyhow::anyhow!("log writer flush timed out"))?
     }
 
     pub fn install_panic_hook(&self) {
@@ -87,15 +228,15 @@ impl Log {
             panic.payload_as_str().unwrap_or("non-string payload")
         );
         // The panic can originate on a thread that already holds the log lock.
-        let guard = self.0.lock.try_lock();
+        let guard = self.0.inner.lock.try_lock();
         let rotate = !matches!(guard, Err(std::sync::TryLockError::WouldBlock));
-        let _ = append_log(&self.0.path, &message, true, rotate);
+        let _ = append_log_line(&self.0.inner.path, &format_log_line(&message), true, rotate);
         drop(guard);
         let trace = std::backtrace::Backtrace::force_capture();
-        let _guard = self.0.lock.try_lock();
-        let _ = append_log(
-            &self.0.path,
-            &format!("PANIC backtrace: {trace}"),
+        let _guard = self.0.inner.lock.try_lock();
+        let _ = append_log_line(
+            &self.0.inner.path,
+            &format_log_line(&format!("PANIC backtrace: {trace}")),
             false,
             false,
         );
@@ -109,16 +250,29 @@ fn timestamp() -> String {
     format!("{}.{:03}", now.as_secs(), now.subsec_millis())
 }
 
-fn append_log(path: &Path, message: &str, durable: bool, rotate: bool) -> Result<()> {
-    if rotate && path.metadata().is_ok_and(|entry| entry.len() >= LOG_LIMIT) {
-        fs::rename(path, path.with_extension("log.1"))?;
-    }
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+fn format_log_line(message: &str) -> String {
     let safe: String = message
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    let line = format!("{} pid={} {safe}\n", timestamp(), process::id());
+    format!("{} pid={} {safe}\n", timestamp(), process::id())
+}
+
+fn write_formatted_line(inner: &LogInner, line: &str, durable: bool, rotate: bool) -> Result<()> {
+    #[cfg(test)]
+    if !inner.write_delay.is_zero() {
+        thread::sleep(inner.write_delay);
+    }
+    let _guard = inner.lock.lock().unwrap_or_else(|error| error.into_inner());
+    append_log_line(&inner.path, line, durable, rotate)
+        .with_context(|| format!("write diagnostic log {}", inner.path.display()))
+}
+
+fn append_log_line(path: &Path, line: &str, durable: bool, rotate: bool) -> Result<()> {
+    if rotate && path.metadata().is_ok_and(|entry| entry.len() >= LOG_LIMIT) {
+        fs::rename(path, path.with_extension("log.1"))?;
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     file.write_all(line.as_bytes())?;
     if durable {
         file.sync_all()?;
@@ -246,33 +400,61 @@ impl State {
         })
     }
 
+    #[cfg(test)]
     pub fn finish(&self, result: &Result<()>) -> Result<()> {
+        self.finish_with_cleanup(result, true)
+    }
+
+    pub fn finish_with_cleanup(&self, result: &Result<()>, cleanup_complete: bool) -> Result<()> {
         self.trace.event(
-            if result.is_ok() {
+            if result.is_ok() && cleanup_complete {
                 Phase::CleanExit
             } else {
                 Phase::ErrorExit
             },
             None,
         );
-        self.trace.flush();
+        if let Err(error) = self.trace.flush() {
+            let _ = self.log.lifecycle(format!(
+                "DIAGNOSTICS flush failed run_id={}: {error:#}",
+                self.run_id
+            ));
+        }
         let outcome = match result {
-            Ok(()) => format!("EXIT clean run_id={}", self.run_id),
+            Ok(()) if cleanup_complete => format!("EXIT clean run_id={}", self.run_id),
+            Ok(()) => format!("EXIT incomplete_cleanup run_id={}", self.run_id),
             Err(error) => format!("EXIT error run_id={}: {error:#}", self.run_id),
         };
         self.log.lifecycle(outcome)?;
+        if !cleanup_complete {
+            let marker_note = format!(
+                "pid={} run_id={} cleanup=incomplete\n",
+                process::id(),
+                self.run_id
+            );
+            let _ = atomic_write(&self.marker, marker_note.as_bytes());
+            let _ = self.log.lifecycle(format!(
+                "CLEANUP running marker retained (incomplete teardown) run_id={}",
+                self.run_id
+            ));
+            let _ = self.log.flush();
+            return Ok(());
+        }
         let cleanup = fs::remove_file(&self.marker).context("remove running marker");
         match &cleanup {
-            Ok(()) => self.log.write(format!(
-                "CLEANUP running marker removed run_id={}",
-                self.run_id
-            )),
+            Ok(()) => {
+                let _ = self.log.lifecycle(format!(
+                    "CLEANUP running marker removed run_id={}",
+                    self.run_id
+                ));
+            }
             Err(error) => {
                 let _ = self
                     .log
                     .lifecycle(format!("CLEANUP failed run_id={}: {error:#}", self.run_id));
             }
         }
+        let _ = self.log.flush();
         cleanup
     }
 
@@ -433,7 +615,7 @@ mod tests {
         let result = std::thread::Builder::new()
             .name("isolated-panic".into())
             .spawn(move || {
-                let _guard = log.0.lock.lock().unwrap();
+                let _guard = log.0.inner.lock.lock().unwrap();
                 panic!("intentional diagnostic test");
             })?
             .join();
@@ -455,6 +637,43 @@ mod tests {
         }
         println!("{log}");
         fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn nonblocking_log_unaffected_by_150ms_disk_delay_and_tracks_drops() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("homepod-slow-log-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root)?;
+        let path = root.join("slow.log");
+        let log = Log::for_path_with_delay(path.clone(), Duration::from_millis(150));
+
+        // 32 writes from a real-time loop must complete immediately without blocking on 150 ms disk I/O.
+        let started = Instant::now();
+        for idx in 0..32 {
+            let call_start = Instant::now();
+            log.write(format!("realtime tick {idx}"));
+            assert!(
+                call_start.elapsed() < Duration::from_millis(20),
+                "Log::write blocked for {:?}",
+                call_start.elapsed()
+            );
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "32 Log::write calls should not stall on 150 ms disk delay (took {:?})",
+            started.elapsed()
+        );
+
+        // Overflowing the bounded queue drops excess lines non-blockingly and counts them.
+        for idx in 0..(LOG_QUEUE_LIMIT + 64) {
+            log.write(format!("flood {idx}"));
+        }
+        assert!(
+            log.dropped_lines() > 0,
+            "expected bounded queue saturation to drop non-blockingly"
+        );
+        drop(log);
+        let _ = fs::remove_dir_all(root);
         Ok(())
     }
 }
