@@ -7,6 +7,7 @@ mod control;
 mod diagnostics;
 mod discovery;
 mod pairing;
+mod realtime;
 mod state;
 mod stream;
 mod tray;
