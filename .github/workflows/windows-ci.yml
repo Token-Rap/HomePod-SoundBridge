@@ -26,9 +26,9 @@ jobs:
         run: ./build-release.ps1 -Verify -Headless
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: SoundBridge-windows-x64
+          name: HomePod-SoundBridge-windows-x64
           path: |
-            target/soundbridge-dist/SoundBridge-windows-x64.zip
-            target/soundbridge-dist/SoundBridge-windows-x64.zip.sha256
+            target/homepod-soundbridge-dist/HomePod-SoundBridge-windows-x64.zip
+            target/homepod-soundbridge-dist/HomePod-SoundBridge-windows-x64.zip.sha256
           if-no-files-found: error
           compression-level: 0

@@ -290,6 +290,26 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
             verify_hidden_stream(&audio)?;
             ensure!(ctl(&["window", "show"])?["window_visible"] == true);
             ensure!(unsafe { IsWindowVisible(window) } != 0);
+            click(window, w!("启动时自动连接"))?;
+            wait_for("window checkbox toggles auto_connect off", || {
+                ctl(&["status"]).is_ok_and(|data| data["auto_connect"] == false)
+            })?;
+            click(window, w!("启动时自动连接"))?;
+            wait_for("window checkbox toggles auto_connect on", || {
+                ctl(&["status"]).is_ok_and(|data| data["auto_connect"] == true)
+            })?;
+            click(window, w!("断线自动重连"))?;
+            wait_for("window checkbox toggles reconnect off", || {
+                ctl(&["status"]).is_ok_and(|data| data["reconnect"] == false)
+            })?;
+            click(window, w!("断线自动重连"))?;
+            wait_for("window checkbox toggles reconnect on", || {
+                ctl(&["status"]).is_ok_and(|data| data["reconnect"] == true)
+            })?;
+            click(window, w!("标记断音"))?;
+            wait_for("window mark button saves dropout marker", || {
+                has_text(window, "已保存断音标记")
+            })?;
             ensure!(ctl(&["buffer", "manual", "81"])?["manual_ms"] == 81);
             wait_for("CLI changes option shown by native window", || {
                 has_text(window, "当前会话 · 自动缓冲")
@@ -514,5 +534,193 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
     ensure!(teardown.contains("TRAY cleanup complete reason=tray_menu"));
     println!("Active loopback receiver acknowledged TEARDOWN during tray cleanup");
     fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "captures privacy-safe UI screenshots when SOUNDBRIDGE_CAPTURE_DIR is set"]
+fn capture_privacy_safe_readme_screenshots() -> Result<()> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+    use windows_sys::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+        DeleteDC, DeleteObject, GetDC, HDC, ReleaseDC, SelectObject,
+    };
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn PrintWindow(hwnd: HWND, hdc: HDC, flags: u32) -> i32;
+    }
+
+    fn save_window_bmp(hwnd: HWND, path: &Path) -> Result<()> {
+        let mut rect = RECT::default();
+        ensure!(
+            unsafe { GetWindowRect(hwnd, &mut rect) } != 0,
+            "query window rect"
+        );
+        let mut frame = rect;
+        let _ = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS as u32,
+                (&raw mut frame).cast(),
+                size_of::<RECT>() as u32,
+            )
+        };
+        let full_w = (rect.right - rect.left).max(1);
+        let full_h = (rect.bottom - rect.top).max(1);
+        let screen_dc = unsafe { GetDC(null_mut()) };
+        ensure!(!screen_dc.is_null(), "acquire screen DC");
+        let mem_dc = unsafe { CreateCompatibleDC(screen_dc) };
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: full_w,
+                biHeight: -full_h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut core::ffi::c_void = null_mut();
+        let dib =
+            unsafe { CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+        ensure!(!dib.is_null() && !bits.is_null(), "allocate capture DIB");
+        let old = unsafe { SelectObject(mem_dc, dib) };
+        let ok = unsafe { PrintWindow(hwnd, mem_dc, 2) } != 0;
+        let pixel_bytes = (full_w as usize) * (full_h as usize) * 4;
+        let full_pixels =
+            unsafe { std::slice::from_raw_parts(bits.cast::<u8>(), pixel_bytes) }.to_vec();
+        unsafe {
+            SelectObject(mem_dc, old);
+            DeleteObject(dib);
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+        }
+        ensure!(ok, "PrintWindow failed");
+
+        // Crop to the crisp visible DWM frame bounds (strips invisible Win11 resize gutters).
+        let crop_x = (frame.left - rect.left).clamp(0, full_w - 1);
+        let crop_y = (frame.top - rect.top).clamp(0, full_h - 1);
+        let width = (frame.right - frame.left).clamp(1, full_w - crop_x);
+        let height = (frame.bottom - frame.top).clamp(1, full_h - crop_y);
+        let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for row in crop_y..(crop_y + height) {
+            let start = ((row * full_w + crop_x) as usize) * 4;
+            let end = start + (width as usize) * 4;
+            pixels.extend_from_slice(&full_pixels[start..end]);
+        }
+
+        // Write standard 32-bit top-down BMP (negative height in BITMAPINFOHEADER).
+        let file_size = (14 + 40 + pixels.len()) as u32;
+        let mut bmp = Vec::with_capacity(file_size as usize);
+        bmp.extend_from_slice(b"BM");
+        bmp.extend_from_slice(&file_size.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&54u32.to_le_bytes());
+        bmp.extend_from_slice(&40u32.to_le_bytes());
+        bmp.extend_from_slice(&width.to_le_bytes());
+        bmp.extend_from_slice(&(-height).to_le_bytes());
+        bmp.extend_from_slice(&1u16.to_le_bytes());
+        bmp.extend_from_slice(&32u16.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&(pixels.len() as u32).to_le_bytes());
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0i32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&0u32.to_le_bytes());
+        bmp.extend_from_slice(&pixels);
+        fs::write(path, bmp)?;
+        Ok(())
+    }
+
+    let out_dir = PathBuf::from(
+        std::env::var("SOUNDBRIDGE_CAPTURE_DIR")
+            .context("set SOUNDBRIDGE_CAPTURE_DIR to capture UI screenshots")?,
+    );
+    fs::create_dir_all(&out_dir)?;
+
+    let root = std::env::temp_dir().join(format!("soundbridge-capture-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    fs::write(
+        root.join("config.json"),
+        r#"{"target":"demo-living-room","auto_connect":true,"reconnect":true,"buffer_mode":"auto","buffer_ms":80}"#,
+    )?;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let addr = listener.local_addr()?;
+    let (sock_tx, sock_rx) = mpsc::channel();
+    let server = thread::spawn(move || serve_cast(listener, sock_tx));
+
+    let demo_devices = vec![
+        Device {
+            name: "Living Room HomePod".into(),
+            id: "demo-living-room".into(),
+            address: addr,
+            model: "AudioAccessory6,1".into(),
+            flags: 4,
+            features: 1 << 43,
+            access: None,
+            password: false,
+        },
+        Device {
+            name: "Studio HomePod mini".into(),
+            id: "demo-studio-mini".into(),
+            address: addr,
+            model: "AudioAccessory5,1".into(),
+            flags: 4,
+            features: 1 << 43,
+            access: None,
+            password: false,
+        },
+        Device {
+            name: "Bedroom HomePod".into(),
+            id: "demo-bedroom".into(),
+            address: addr,
+            model: "AudioAccessory1,1".into(),
+            flags: 4,
+            features: 1 << 43,
+            access: None,
+            password: false,
+        },
+    ];
+
+    run_case(
+        &root,
+        true,
+        Arc::new(move || Ok(demo_devices.clone())),
+        TestExit::TrayMenu,
+        |window, _| {
+            let (_event, _audio) = sock_rx.recv_timeout(Duration::from_secs(6))?;
+            wait_for("demo streaming window ready", || {
+                (unsafe { IsWindowVisible(window) != 0 })
+                    && has_text(window, "已连接")
+                    && has_text(window, "Living Room HomePod")
+                    && has_text(window, "当前会话 · 自动缓冲")
+            })?;
+            thread::sleep(Duration::from_millis(350));
+            save_window_bmp(window, &out_dir.join("raw-streaming.bmp"))?;
+
+            // Disconnect and show Ready / Manual buffer configuration state.
+            let disconnect =
+                unsafe { FindWindowExW(window, null_mut(), w!("Button"), w!("断开")) };
+            ensure!(!disconnect.is_null());
+            let id = unsafe { GetDlgCtrlID(disconnect) } as usize;
+            ensure!(unsafe { PostMessageW(window, WM_COMMAND, id, disconnect as isize) } != 0);
+            wait_for("demo window disconnected", || has_text(window, "已断开"))?;
+            click(window, w!("自动调整"))?;
+            save_buffer(window, "80")?;
+            wait_for("demo manual buffer saved", || {
+                has_text(window, "已保存，下次连接生效")
+            })?;
+            thread::sleep(Duration::from_millis(300));
+            save_window_bmp(window, &out_dir.join("raw-ready.bmp"))?;
+            Ok(())
+        },
+    )?;
+    server.join().expect("demo mock receiver panicked")?;
+    let _ = fs::remove_dir_all(root);
     Ok(())
 }

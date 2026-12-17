@@ -1,6 +1,6 @@
 [CmdletBinding()]
 param(
-    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'target/soundbridge-dist'),
+    [string]$OutputDirectory = (Join-Path $PSScriptRoot 'target/homepod-soundbridge-dist'),
     [switch]$Verify,
     [switch]$Headless
 )
@@ -9,9 +9,9 @@ Set-StrictMode -Version 3
 $ErrorActionPreference = 'Stop'
 $target = 'x86_64-pc-windows-msvc'
 $toolchain = '1.98.1'
-$archiveName = 'SoundBridge-windows-x64.zip'
+$archiveName = 'HomePod-SoundBridge-windows-x64.zip'
 $encoding = [Text.UTF8Encoding]::new($false)
-$entries = @('SoundBridge.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'DEPENDENCY-LICENSES.txt')
+$entries = @('HomePodSoundBridge.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'DEPENDENCY-LICENSES.txt')
 
 function Invoke-Cargo([string[]]$Arguments) {
     & cargo @Arguments
@@ -20,7 +20,7 @@ function Invoke-Cargo([string[]]$Arguments) {
 
 function Get-LicenseText($metadata) {
     $lines = [Collections.Generic.List[string]]::new()
-    $lines.Add("SoundBridge dependency notices for $target")
+    $lines.Add("HomePod SoundBridge dependency notices for $target")
     $packageById = @{}
     foreach ($package in $metadata.packages) { $packageById[$package.id] = $package }
     $reachable = [Collections.Generic.HashSet[string]]::new()
@@ -102,7 +102,7 @@ try {
     $cargoRoot = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
     $env:CARGO_ENCODED_RUSTFLAGS = @(
         '-C', 'target-feature=+crt-static',
-        "--remap-path-prefix=$PSScriptRoot=/soundbridge",
+        "--remap-path-prefix=$PSScriptRoot=/homepod-soundbridge",
         "--remap-path-prefix=$cargoRoot=/cargo"
     ) -join [char]0x1F
     $metadata = (Invoke-Cargo @('metadata', '--locked', '--format-version', '1', '--filter-platform', $target)) | ConvertFrom-Json
@@ -113,7 +113,7 @@ try {
     New-Item -ItemType Directory -Path $destination -Force | Out-Null
     $staging = Join-Path $destination ('.stage-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $staging | Out-Null
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $staging 'SoundBridge.exe')
+    Copy-Item -LiteralPath $exe -Destination (Join-Path $staging 'HomePodSoundBridge.exe')
     foreach ($name in @('README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md')) {
         # Normalize line endings so checkout settings do not change the ZIP contents.
         $body = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $name)).Replace("`r`n", "`n")
