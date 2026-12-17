@@ -16,7 +16,7 @@ HomePod SoundBridge captures audio from the default Windows playback device via 
 
 - **Native Desktop & Tray UI** — Clean Windows 10/11 interface showing live streaming state, active effective buffer, discovered HomePods (`HomePod`, `HomePod mini`, `HomePod (2nd gen)`), one-click refresh/connect/disconnect, and synced tray controls.
 - **Adaptive & Manual Buffering (`15–400 ms`)** — Automatic mode starts at `60 ms` and adapts continuously to network timing and retransmission requests; or lock in a manual target from `15` to `400 ms`.
-- **Resilient Connection Lifecycle** — Optional auto-connect on startup (`启动时自动连接`), independent automatic reconnect with `2–30 s` backoff (`断线自动重连`), and pre-playback idle checks so active HomePod playback is respected.
+- **Resilient Connection Lifecycle** — Optional **Auto-connect on launch**, independent **Auto-reconnect on drop** with `2–30 s` backoff, and pre-playback idle checks so active HomePod playback is respected.
 - **Privacy-First Local Dropout Diagnostics** — Mark an audio glitch directly from the main window, tray menu, or CLI and inspect a local timing/retransmission summary. All diagnostics stay on your PC; audio samples and PINs are never recorded.
 - **Agent-Ready Local CLI (`ctl`)** — Deterministic JSON IPC over user- and session-scoped Windows named pipes for PowerShell automation and AI agent skills.
 
@@ -48,14 +48,15 @@ HomePod SoundBridge captures audio from the default Windows playback device via 
    ```
 2. **Extract and launch `HomePodSoundBridge.exe`**. The main window opens and scans the local network for HomePod receivers automatically.
 3. **Connect to a HomePod**:
-   - Select a HomePod in the **发现的设备** list and click **连接** (or double-click a device row), or pick a receiver from the notification-area tray menu (**连接到 HomePod**).
-   - Closing the main window hides HomePod SoundBridge to the system tray without interrupting audio. Use **打开主窗口** to reopen it, **断开** to stop streaming, or **退出** to exit cleanly.
+   - Select a HomePod in the **Discovered Devices** list and click **Connect** (or double-click a device row), or pick a receiver from the notification-area tray menu (**Connect to HomePod**).
+   - Closing the main window hides HomePod SoundBridge to the system tray without interrupting audio. Use **Open Main Window** to reopen it, **Disconnect** to stop streaming, or **Quit** to exit cleanly.
 
 ### Startup & Buffer Behavior
 
 - Pass the `tray` argument (`.\HomePodSoundBridge.exe tray`) to launch directly in the notification area with the window hidden.
-- Toggle **启动时自动连接** (auto-connect on launch) and **断线自动重连** (auto-reconnect on drop, enabled by default with 2–30 s backoff) from either the main window or the tray menu. HomePod SoundBridge checks whether the receiver already reports an active session before opening audio.
-- Choose **自动调整** (automatic buffering, starting at 60 ms) or enter a manual value between `15` and `400 ms` and click **保存缓冲**. Changes apply on the next connection attempt (including automatic reconnects) while the current session keeps its active setting. Switching back to automatic preserves your previous manual value.
+- Set `SOUNDBRIDGE_LANG=en` before launch to run the desktop window and tray menu in English (matching the screenshots above).
+- Toggle **Auto-connect on launch** and **Auto-reconnect on drop** (enabled by default with 2–30 s backoff) from either the main window or the tray menu. HomePod SoundBridge checks whether the receiver already reports an active session before opening audio.
+- Choose **Auto buffer** (automatic buffering, starting at 60 ms) or enter a manual value between `15` and `400 ms` and click **Save Buffer**. Changes apply on the next connection attempt (including automatic reconnects) while the current session keeps its active setting. Switching back to automatic preserves your previous manual value.
 
 ---
 
@@ -114,8 +115,8 @@ HomePod SoundBridge targets a single IPv4 HomePod using AirPlay 2 with NTP timin
 
 If you hear an audio glitch or dropout:
 
-1. Click **标记断音** in the main window, choose **标记刚才的断音** in the tray menu, or run `ctl mark`.
-2. Wait roughly 30 seconds so the post-event window is captured, then click **诊断摘要**, choose **查看断音诊断摘要**, or run `.\HomePodSoundBridge.exe diagnose`.
+1. Click **Mark Dropout** in the main window, choose **Mark Recent Dropout** in the tray menu, or run `ctl mark`.
+2. Wait roughly 30 seconds so the post-event window is captured, then click **Summary**, choose **View Dropout Summary**, or run `.\HomePodSoundBridge.exe diagnose`.
 3. Filter by time window with `diagnose --last <minutes>` or `diagnose --from-ms <start> --to-ms <end>` (UTC Unix milliseconds).
 
 HomePod SoundBridge maintains a lightweight rolling window in memory and retains short local segments around user marks and detected anomalies. Summaries break down captured frames, packet scheduling jitter, retransmission counts, gaps, and adaptive buffer changes. Diagnostics remain strictly local; audio samples and PINs are excluded.
