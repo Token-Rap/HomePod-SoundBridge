@@ -12,22 +12,30 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
 use windows_sys::Win32::NetworkManagement::IpHelper::{
-    ICMP_ECHO_REPLY, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
+    ICMP_ECHO_REPLY, IP_REQ_TIMED_OUT, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
 };
 
 use crate::state::{BUFFER_MS, DEFAULT_BUFFER_MS};
 
 const HISTORY: Duration = Duration::from_secs(120);
+const SPIKE_HISTORY: Duration = Duration::from_secs(600);
+const SPIKE_BUCKET: Duration = Duration::from_secs(5);
+const RESEND_COOLDOWN: Duration = Duration::from_secs(180);
+const RESEND_BURST_WINDOW: Duration = Duration::from_secs(2);
 const GUARD_MS: f64 = 8.0;
 const HEADROOM_MS: f64 = 5.0;
 const PACKET_MS: f64 = 8.0;
 const RTT_PERCENTILE: usize = 95;
 const RTT_RESEND_PERCENTILE: usize = 98;
+const RESEND_BASE_BOOST_MS: f64 = 24.0;
+const RESEND_PER_PACKET_BOOST_MS: f64 = 4.0;
+const RESEND_MAX_BOOST_MS: f64 = 80.0;
 const RAISE_HYSTERESIS_MS: f64 = 4.0;
 const LOWER_HYSTERESIS_MS: f64 = 16.0;
 const MAX_RAISE_MS_PER_SEC: f64 = 25.0;
 const MAX_DECAY_MS_PER_SEC: f64 = 4.0;
 const DECAY_HOLD: Duration = Duration::from_secs(15);
+const ICMP_TIMEOUT_MS: u32 = 400;
 
 fn percentile(sorted: &[f64], p: usize, reject_single_outlier: bool) -> f64 {
     let len = sorted.len();
@@ -58,11 +66,17 @@ impl Recent {
 pub struct Adaptive {
     rtt: Recent,
     late: Recent,
+    spike_origin: Option<Instant>,
+    spike_buckets: VecDeque<(u64, Instant, f64)>,
     last_resend: Option<Instant>,
+    resend_burst_packets: u64,
+    resend_floor: f64,
+    decay_inhibit_until: Option<Instant>,
     target: f64,
     last_update: Option<Instant>,
     below_since: Option<Instant>,
     raised: bool,
+    raising: bool,
     decaying: bool,
 }
 
@@ -71,23 +85,62 @@ impl Default for Adaptive {
         Self {
             rtt: Recent(VecDeque::new()),
             late: Recent(VecDeque::new()),
+            spike_origin: None,
+            spike_buckets: VecDeque::new(),
             last_resend: None,
+            resend_burst_packets: 0,
+            resend_floor: 0.0,
+            decay_inhibit_until: None,
             target: f64::from(DEFAULT_BUFFER_MS),
             last_update: None,
             below_since: None,
             raised: false,
+            raising: false,
             decaying: false,
         }
     }
 }
 
 impl Adaptive {
-    pub fn resend(&mut self, now: Instant) {
+    pub fn resend(&mut self, now: Instant, packets: u64) {
+        if packets == 0 {
+            return;
+        }
+        let burst = if self
+            .last_resend
+            .is_some_and(|at| now.saturating_duration_since(at) <= RESEND_BURST_WINDOW)
+        {
+            self.resend_burst_packets.saturating_add(packets)
+        } else {
+            packets
+        };
+        self.resend_burst_packets = burst;
         self.last_resend = Some(now);
+        let boost = (RESEND_BASE_BOOST_MS
+            + (burst.saturating_sub(1) as f64) * RESEND_PER_PACKET_BOOST_MS)
+            .min(RESEND_MAX_BOOST_MS);
+        let upper = f64::from(*BUFFER_MS.end());
+        if self.raised || burst >= 2 || self.target < f64::from(DEFAULT_BUFFER_MS) {
+            self.resend_floor = self.resend_floor.max((self.target + boost).min(upper));
+            self.decay_inhibit_until = Some(now + RESEND_COOLDOWN);
+        }
     }
 
     pub fn rtt(&mut self, at: Instant, ms: f64) {
+        if !ms.is_finite() || ms < 0.0 {
+            return;
+        }
         self.rtt.add(at, ms);
+        let origin = *self.spike_origin.get_or_insert(at);
+        let bucket = at.saturating_duration_since(origin).as_secs() / SPIKE_BUCKET.as_secs();
+        if let Some((last_bucket, last_at, peak)) = self.spike_buckets.back_mut()
+            && *last_bucket == bucket
+        {
+            *last_at = (*last_at).max(at);
+            *peak = peak.max(ms);
+        } else {
+            self.spike_buckets.push_back((bucket, at, ms));
+        }
     }
 
     pub fn update(&mut self, now: Instant, late: Duration) -> u32 {
@@ -98,10 +151,22 @@ impl Adaptive {
             .values(now)
             .filter(|ms| ms.is_finite() && *ms >= 0.0)
             .collect();
+        while self
+            .spike_buckets
+            .front()
+            .is_some_and(|&(_, at, _)| now.saturating_duration_since(at) > SPIKE_HISTORY)
+        {
+            self.spike_buckets.pop_front();
+        }
         let recent_resend = self
             .last_resend
-            .is_some_and(|at| now.saturating_duration_since(at) < HISTORY);
-        let (min_rtt, effective_rtt) = if rtt_samples.is_empty() {
+            .is_some_and(|at| now.saturating_duration_since(at) < RESEND_COOLDOWN);
+        let decay_inhibited = self.decay_inhibit_until.is_some_and(|until| now < until);
+        if !decay_inhibited {
+            self.decay_inhibit_until = None;
+            self.resend_floor = 0.0;
+        }
+        let (min_rtt, short_rtt) = if rtt_samples.is_empty() {
             (5.0, 15.0)
         } else {
             rtt_samples.sort_by(f64::total_cmp);
@@ -115,32 +180,56 @@ impl Adaptive {
                 percentile(&rtt_samples, pct, !recent_resend),
             )
         };
+        let spike_rtt = if self.spike_buckets.len() >= 2 {
+            let mut peaks: Vec<f64> = self
+                .spike_buckets
+                .iter()
+                .map(|&(_, _, peak)| peak)
+                .collect();
+            peaks.sort_by(f64::total_cmp);
+            // Keep a multi-minute floor from recurring spikes while rejecting a single outlier.
+            peaks[peaks.len() - 2]
+        } else {
+            0.0
+        };
+        let effective_rtt = short_rtt.max(spike_rtt);
         let mut need = GUARD_MS + late_ms + effective_rtt;
         if recent_resend {
             need = need.max(GUARD_MS + late_ms + PACKET_MS + 2.0 * min_rtt);
         }
         let lower = f64::from(*BUFFER_MS.start());
         let upper = f64::from(*BUFFER_MS.end());
-        let desired = (need.clamp(lower, upper) + HEADROOM_MS).min(upper);
+        let desired = (need.clamp(lower, upper) + HEADROOM_MS)
+            .max(self.resend_floor)
+            .min(upper);
 
         let dt = self.last_update.map_or(1.0, |prev| {
             now.saturating_duration_since(prev).as_secs_f64()
         });
         self.last_update = Some(now);
 
-        if desired > self.target + RAISE_HYSTERESIS_MS || (desired >= upper && self.target < upper)
+        if (self.raising && desired > self.target)
+            || desired > self.target + RAISE_HYSTERESIS_MS
+            || (desired >= upper && self.target < upper)
         {
             self.below_since = None;
             self.decaying = false;
+            self.raising = true;
             if dt > 0.0 {
                 let max_step = MAX_RAISE_MS_PER_SEC * dt;
                 self.target = (self.target + (desired - self.target).min(max_step)).min(upper);
                 self.raised = true;
+                if self.target >= desired {
+                    self.raising = false;
+                }
             }
         } else if desired >= self.target {
             self.below_since = None;
+            self.raising = false;
             self.decaying = false;
-        } else if self.decaying || desired < self.target - LOWER_HYSTERESIS_MS {
+        } else if !decay_inhibited && (self.decaying || desired < self.target - LOWER_HYSTERESIS_MS)
+        {
+            self.raising = false;
             let since = *self.below_since.get_or_insert(now);
             if !self.raised || now.saturating_duration_since(since) >= DECAY_HOLD {
                 self.decaying = true;
@@ -155,6 +244,8 @@ impl Adaptive {
             }
         } else {
             self.below_since = None;
+            self.raising = false;
+            self.decaying = false;
         }
 
         self.target.ceil() as u32
@@ -182,6 +273,7 @@ impl Ping {
                 let payload = b"homepod-cast";
                 let destination = u32::from_ne_bytes(address.octets());
                 let mut reply = [0_u64; 16];
+                let mut seen_reply = false;
                 loop {
                     thread::park_timeout(Duration::from_millis(200));
                     if stopping.load(Ordering::Relaxed) {
@@ -197,15 +289,25 @@ impl Ping {
                             null(),
                             reply.as_mut_ptr().cast(),
                             size_of_val(&reply) as u32,
-                            300,
+                            ICMP_TIMEOUT_MS,
                         )
                     };
                     let now = Instant::now();
+                    let elapsed_ms = (now - started).as_secs_f64() * 1_000.0;
                     // The aligned buffer holds the header, echoed payload and ICMP error space.
-                    if count != 0
-                        && unsafe { (*reply.as_ptr().cast::<ICMP_ECHO_REPLY>()).Status } == 0
+                    let status = (count != 0)
+                        .then(|| unsafe { (*reply.as_ptr().cast::<ICMP_ECHO_REPLY>()).Status });
+                    if status == Some(0) {
+                        seen_reply = true;
+                        let _ = send.try_send((now, elapsed_ms));
+                    } else if seen_reply
+                        && !stopping.load(Ordering::Relaxed)
+                        && (status == Some(IP_REQ_TIMED_OUT)
+                            || (count == 0 && elapsed_ms >= f64::from(ICMP_TIMEOUT_MS) * 0.75))
                     {
-                        let _ = send.try_send((now, (now - started).as_secs_f64() * 1_000.0));
+                        // Once ICMP replies work on this link, a timeout represents a real
+                        // >=ICMP_TIMEOUT_MS Wi-Fi stall rather than an ICMP firewall block.
+                        let _ = send.try_send((now, elapsed_ms.max(f64::from(ICMP_TIMEOUT_MS))));
                     }
                 }
                 unsafe { IcmpCloseHandle(handle) };
@@ -248,9 +350,12 @@ mod tests {
         assert_eq!(current, 20);
 
         // A resend increases target smoothly.
-        buffer.resend(now);
+        buffer.resend(now, 1);
         let after_resend = buffer.update(now, Duration::ZERO);
-        assert!(after_resend >= 25);
+        assert!(
+            after_resend >= 40,
+            "expected resend boost, got {after_resend}"
+        );
 
         // Sustained high RTT + scheduling stall raises target smoothly without a single-step cliff.
         now += Duration::from_secs(1);
@@ -261,8 +366,8 @@ mod tests {
         }
         assert_eq!(current, 123);
 
-        // Immediately after HISTORY expires, DECAY_HOLD keeps target steady before decaying.
-        let calmer = now + HISTORY + Duration::from_secs(1);
+        // Immediately after SPIKE_HISTORY expires, DECAY_HOLD keeps target steady before decaying.
+        let calmer = now + SPIKE_HISTORY + Duration::from_secs(1);
         buffer.rtt(calmer, 2.0);
         assert_eq!(buffer.update(calmer, Duration::ZERO), 123);
 
@@ -277,18 +382,17 @@ mod tests {
     }
 
     #[test]
-    fn isolated_wifi_rtt_spikes_do_not_thrash_target() {
+    fn single_isolated_wifi_rtt_outlier_does_not_thrash_target() {
         let start = Instant::now();
         let mut buffer = Adaptive::default();
         let mut now = start;
-        // Feed realistic 5 Hz ICMP pings: steady 18 ms Wi-Fi with occasional 250-409 ms outliers (~3%).
+        // Feed realistic 5 Hz ICMP pings: steady 18 ms Wi-Fi with one isolated 380 ms fluke ping.
         let mut targets = Vec::new();
         for sec in 0..180 {
             for ping in 0..5 {
                 let sample_at = now + Duration::from_millis(ping * 200);
-                let sample_ms = if sec % 7 == 0 && ping == 0 {
-                    // ~2.8% severe Wi-Fi ICMP spike (250-409 ms)
-                    260.0 + ((sec * 29) % 150) as f64
+                let sample_ms = if sec == 45 && ping == 0 {
+                    380.0
                 } else {
                     18.0 + (ping as f64)
                 };
@@ -303,12 +407,137 @@ mod tests {
         let min_target = *targets.iter().min().unwrap();
         let max_target = *targets.iter().max().unwrap();
         assert!(
-            max_target <= 60,
-            "isolated 260-409 ms ICMP outliers should be filtered by p95 (saw {min_target}..={max_target} ms)"
+            max_target <= 45,
+            "a single isolated 380 ms ICMP outlier must be ignored (saw {min_target}..={max_target} ms)"
         );
         assert!(
-            max_target - min_target <= 10,
-            "target must not thrash under isolated Wi-Fi spikes (saw {min_target}..={max_target} ms)"
+            max_target - min_target <= 5,
+            "target must not thrash under a single isolated spike (saw {min_target}..={max_target} ms)"
+        );
+    }
+
+    #[test]
+    fn recurring_wifi_rtt_spikes_keep_safe_floor_and_avoid_low_decay() {
+        let start = Instant::now();
+        let mut buffer = Adaptive::default();
+        let mut now = start;
+        let mut targets_after_warmup = Vec::new();
+
+        // Simulate 15 minutes of a spiky bedroom Wi-Fi link:
+        // quiet baseline 12..80 ms with recurring 280..370 ms spikes every ~75 seconds
+        // and multi-minute quiet stretches between spikes.
+        for sec in 0..900 {
+            for ping in 0..5 {
+                let sample_at = now + Duration::from_millis(ping * 200);
+                let is_spike = (sec == 30
+                    || sec == 105
+                    || sec == 240
+                    || sec == 420
+                    || sec == 630
+                    || sec == 810)
+                    && ping < 2;
+                let sample_ms = if is_spike {
+                    290.0 + ((sec * 13) % 85) as f64
+                } else {
+                    14.0 + ((sec + ping as usize * 7) % 55) as f64
+                };
+                buffer.rtt(sample_at, sample_ms);
+            }
+            let target = buffer.update(now, Duration::ZERO);
+            // After the second recurring spike has ramped up (~125 s), buffer must hold a safe floor.
+            if sec >= 130 {
+                targets_after_warmup.push(target);
+            }
+            now += Duration::from_secs(1);
+        }
+
+        let min_target = *targets_after_warmup.iter().min().unwrap();
+        let max_target = *targets_after_warmup.iter().max().unwrap();
+        assert!(
+            min_target >= 280,
+            "recurring 290..375 ms Wi-Fi spikes must not decay down to 120-130 ms (saw {min_target}..={max_target} ms)"
+        );
+        let max_step = targets_after_warmup
+            .windows(2)
+            .map(|pair| pair[0].abs_diff(pair[1]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_step <= MAX_RAISE_MS_PER_SEC as u32,
+            "single-second target jump too large: {max_step} ms"
+        );
+
+        // Once the link stays genuinely calm past SPIKE_HISTORY + DECAY_HOLD, target decays smoothly.
+        let mut final_target = *targets_after_warmup.last().unwrap();
+        for _ in 0..720 {
+            for ping in 0..5 {
+                buffer.rtt(now + Duration::from_millis(ping * 200), 14.0);
+            }
+            final_target = buffer.update(now, Duration::ZERO);
+            now += Duration::from_secs(1);
+        }
+        assert!(
+            final_target <= 35,
+            "buffer should recover smoothly after >10 calm minutes (still at {final_target} ms)"
+        );
+    }
+
+    #[test]
+    fn resend_feedback_raises_buffer_and_inhibits_decay_during_cooldown() {
+        let start = Instant::now();
+        let mut buffer = Adaptive::default();
+        let mut now = start;
+
+        // Establish a 123 ms steady buffer via 110 ms RTT.
+        for _ in 0..10 {
+            buffer.rtt(now, 110.0);
+            buffer.update(now, Duration::ZERO);
+            now += Duration::from_secs(1);
+        }
+        let before_resend = buffer.update(now, Duration::ZERO);
+        assert!(
+            (120..=130).contains(&before_resend),
+            "expected ~123 ms baseline, got {before_resend}"
+        );
+
+        // Simulate 30 individual 1-packet RTCP resend requests arriving in a 150 ms burst.
+        for i in 0..30 {
+            buffer.resend(now + Duration::from_millis(i * 5), 1);
+        }
+        // Target should climb smoothly by +80 ms (capped burst boost), not runaway stack to 400 ms.
+        let mut after_burst = before_resend;
+        for _ in 0..6 {
+            now += Duration::from_secs(1);
+            buffer.rtt(now, 15.0);
+            after_burst = buffer.update(now, Duration::ZERO);
+        }
+        assert!(
+            after_burst >= before_resend + 75 && after_burst <= before_resend + 85,
+            "expected bounded +80 ms resend burst boost from {before_resend} ms, got {after_burst} ms"
+        );
+
+        // Even with calm 15 ms RTT throughout RESEND_COOLDOWN, target must NOT decay below after_burst.
+        for _ in 0..165 {
+            now += Duration::from_secs(1);
+            buffer.rtt(now, 15.0);
+            let target = buffer.update(now, Duration::ZERO);
+            assert!(
+                target >= after_burst,
+                "target decayed during resend cooldown: {target} < {after_burst}"
+            );
+        }
+
+        // After RESEND_COOLDOWN and SPIKE_HISTORY expire on a calm link, target smoothly decays.
+        now += SPIKE_HISTORY + Duration::from_secs(1);
+        let mut decayed = after_burst;
+        for _ in 0..80 {
+            now += Duration::from_secs(1);
+            buffer.rtt(now, 15.0);
+            decayed = buffer.update(now, Duration::ZERO);
+        }
+        assert!(
+            decayed <= 35,
+            "target should decay once cooldown and spike history expire (got {decayed} ms)"
         );
     }
 
