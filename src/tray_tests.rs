@@ -57,6 +57,14 @@ fn click(window: HWND, label: windows_sys::core::PCWSTR) -> Result<()> {
 }
 
 fn save_buffer(window: HWND, text: &str) -> Result<()> {
+    save_buffer_with_button(window, text, w!("保存缓冲"))
+}
+
+fn save_buffer_with_button(
+    window: HWND,
+    text: &str,
+    button: windows_sys::core::PCWSTR,
+) -> Result<()> {
     let edit = unsafe { FindWindowExW(window, null_mut(), w!("Edit"), null()) };
     ensure!(!edit.is_null(), "find buffer input");
     let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
@@ -64,7 +72,28 @@ fn save_buffer(window: HWND, text: &str) -> Result<()> {
         unsafe { SetWindowTextW(edit, text.as_ptr()) } != 0,
         "enter buffer value"
     );
-    click(window, w!("保存缓冲"))
+    click(window, button)
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn collect_child_texts(window: HWND) -> Vec<String> {
+    let mut texts = Vec::new();
+    let mut child = null_mut();
+    loop {
+        child = unsafe { FindWindowExW(window, child, null(), null()) };
+        if child.is_null() {
+            break;
+        }
+        let mut text = [0; 512];
+        let count = unsafe { GetWindowTextW(child, text.as_mut_ptr(), 512) };
+        if count > 0 {
+            texts.push(String::from_utf16_lossy(&text[..count as usize]));
+        }
+    }
+    texts
 }
 
 fn run_case(
@@ -74,15 +103,27 @@ fn run_case(
     exit: TestExit,
     verify: impl FnOnce(HWND, &MenuCommands) -> Result<()>,
 ) -> Result<()> {
+    run_case_with_locale(root, show, scan, UiLocale::Zh, exit, verify)
+}
+
+fn run_case_with_locale(
+    root: &Path,
+    show: bool,
+    scan: Scan,
+    locale: UiLocale,
+    exit: TestExit,
+    verify: impl FnOnce(HWND, &MenuCommands) -> Result<()>,
+) -> Result<()> {
     let app_root = root.to_owned();
     let (command_tx, command_rx) = mpsc::channel();
     let app = thread::spawn(move || -> Result<()> {
         let state = State::start(app_root, "tray-ui-test")?;
         let config = state.load_config()?;
-        let result = run_with_scan(&state, config, show, scan, Some(command_tx));
+        let result = run_with_scan(&state, config, show, scan, locale, Some(command_tx));
         let cleanup = state.finish(&result);
         result.and(cleanup)
     });
+    let target_needle = locale.pick("当前目标", "Target:");
     let mut window = null_mut();
     wait_for("native main window created", || {
         window = null_mut();
@@ -95,7 +136,7 @@ fn run_case(
             }
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(window, &mut pid) };
-            if pid == std::process::id() && has_text(window, "当前目标") {
+            if pid == std::process::id() && has_text(window, target_needle) {
                 return true;
             }
         }
@@ -687,34 +728,49 @@ fn capture_privacy_safe_readme_screenshots() -> Result<()> {
         },
     ];
 
-    run_case(
+    run_case_with_locale(
         &root,
         true,
         Arc::new(move || Ok(demo_devices.clone())),
+        UiLocale::En,
         TestExit::TrayMenu,
         |window, _| {
             let (_event, _audio) = sock_rx.recv_timeout(Duration::from_secs(6))?;
             wait_for("demo streaming window ready", || {
                 (unsafe { IsWindowVisible(window) != 0 })
-                    && has_text(window, "已连接")
+                    && has_text(window, "Connected · Streaming audio")
                     && has_text(window, "Living Room HomePod")
-                    && has_text(window, "当前会话 · 自动缓冲")
+                    && has_text(window, "Current session · Auto buffer")
             })?;
+            for text in collect_child_texts(window) {
+                ensure!(
+                    !contains_cjk(&text),
+                    "unexpected CJK text in English UI: {text}"
+                );
+            }
             thread::sleep(Duration::from_millis(350));
             save_window_bmp(window, &out_dir.join("raw-streaming.bmp"))?;
 
             // Disconnect and show Ready / Manual buffer configuration state.
             let disconnect =
-                unsafe { FindWindowExW(window, null_mut(), w!("Button"), w!("断开")) };
+                unsafe { FindWindowExW(window, null_mut(), w!("Button"), w!("Disconnect")) };
             ensure!(!disconnect.is_null());
             let id = unsafe { GetDlgCtrlID(disconnect) } as usize;
             ensure!(unsafe { PostMessageW(window, WM_COMMAND, id, disconnect as isize) } != 0);
-            wait_for("demo window disconnected", || has_text(window, "已断开"))?;
-            click(window, w!("自动调整"))?;
-            save_buffer(window, "80")?;
-            wait_for("demo manual buffer saved", || {
-                has_text(window, "已保存，下次连接生效")
+            wait_for("demo window disconnected", || {
+                has_text(window, "Disconnected")
             })?;
+            click(window, w!("Auto buffer"))?;
+            save_buffer_with_button(window, "80", w!("Save Buffer"))?;
+            wait_for("demo manual buffer saved", || {
+                has_text(window, "Saved. Takes effect on next connection.")
+            })?;
+            for text in collect_child_texts(window) {
+                ensure!(
+                    !contains_cjk(&text),
+                    "unexpected CJK text in English UI: {text}"
+                );
+            }
             thread::sleep(Duration::from_millis(300));
             save_window_bmp(window, &out_dir.join("raw-ready.bmp"))?;
             Ok(())
@@ -723,4 +779,64 @@ fn capture_privacy_safe_readme_screenshots() -> Result<()> {
     server.join().expect("demo mock receiver panicked")?;
     let _ = fs::remove_dir_all(root);
     Ok(())
+}
+
+#[test]
+fn english_locale_labels_have_no_cjk_characters() {
+    assert_eq!(UiLocale::parse("en"), UiLocale::En);
+    assert_eq!(UiLocale::parse("en-US"), UiLocale::En);
+    assert_eq!(UiLocale::parse("EN_GB"), UiLocale::En);
+    assert_eq!(UiLocale::parse("english"), UiLocale::En);
+    assert_eq!(UiLocale::parse("zh"), UiLocale::Zh);
+    assert_eq!(UiLocale::parse("zh-CN"), UiLocale::Zh);
+    assert_eq!(UiLocale::parse(""), UiLocale::Zh);
+
+    let auto_cfg = Config {
+        buffer_mode: BufferMode::Auto,
+        buffer_ms: 80,
+        ..Config::default()
+    };
+    let manual_cfg = Config {
+        buffer_mode: BufferMode::Manual,
+        buffer_ms: 80,
+        ..Config::default()
+    };
+    let states = [
+        Connection::Disconnected,
+        Connection::Connecting(BufferMode::Auto, 60),
+        Connection::Connecting(BufferMode::Manual, 80),
+        Connection::Connected {
+            mode: BufferMode::Auto,
+            buffer_ms: 60,
+            name: "Living Room HomePod".into(),
+        },
+        Connection::Connected {
+            mode: BufferMode::Manual,
+            buffer_ms: 90,
+            name: "Living Room HomePod".into(),
+        },
+        Connection::Retry("Connection lost, retrying in 2 s".into()),
+        Connection::Disconnecting,
+        Connection::Failed("Saved HomePod was not found.".into()),
+    ];
+    for state in &states {
+        assert!(!contains_cjk(state.label(UiLocale::En)));
+        assert!(!contains_cjk(&state.header_pill(UiLocale::En)));
+        assert!(!contains_cjk(
+            &state.buffer_summary(&auto_cfg, UiLocale::En)
+        ));
+        assert!(!contains_cjk(
+            &state.buffer_summary(&manual_cfg, UiLocale::En)
+        ));
+    }
+    for model in [
+        "AudioAccessory1,1",
+        "AudioAccessory1,2",
+        "AudioAccessory5,1",
+        "AudioAccessory6,1",
+        "AudioAccessory9,1",
+        "OtherModel",
+    ] {
+        assert!(!contains_cjk(&friendly_model(model, UiLocale::En)));
+    }
 }

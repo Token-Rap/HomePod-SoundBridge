@@ -30,7 +30,9 @@ use crate::diagnostics::{self, Phase, Trace};
 use crate::discovery::{self, Device};
 use crate::state::{self, BufferMode, Config, Log, State};
 use crate::stream::{self, Authorization, Busy, Source, StreamEvent};
-use crate::window::{Action, DeviceRow, MainWindow, StatusTone, ViewState, brand_icon_rgba};
+use crate::window::{
+    Action, DeviceRow, MainWindow, StatusTone, UiLocale, ViewState, brand_icon_rgba,
+};
 
 #[cfg(test)]
 #[path = "tray_tests.rs"]
@@ -52,14 +54,16 @@ enum Connection {
 }
 
 impl Connection {
-    fn label(&self) -> &str {
+    fn label(&self, locale: UiLocale) -> &str {
         match self {
-            Self::Disconnected => "已断开",
-            Self::Connecting(..) => "正在连接…",
-            Self::Connected { .. } => "已连接 · 正在发送音频",
-            Self::Retry(_) => "等待重连",
-            Self::Disconnecting => "正在断开…",
-            Self::Failed(_) => "连接失败",
+            Self::Disconnected => locale.pick("已断开", "Disconnected"),
+            Self::Connecting(..) => locale.pick("正在连接…", "Connecting…"),
+            Self::Connected { .. } => {
+                locale.pick("已连接 · 正在发送音频", "Connected · Streaming audio")
+            }
+            Self::Retry(_) => locale.pick("等待重连", "Waiting to reconnect"),
+            Self::Disconnecting => locale.pick("正在断开…", "Disconnecting…"),
+            Self::Failed(_) => locale.pick("连接失败", "Connection failed"),
         }
     }
 
@@ -94,21 +98,53 @@ impl Connection {
         }
     }
 
-    fn header_pill(&self) -> String {
+    fn header_pill(&self, locale: UiLocale) -> String {
         match self {
-            Self::Connected { buffer_ms, .. } => format!("实时传输 · {buffer_ms} ms"),
-            Self::Connecting(..) => "正在连接".into(),
-            Self::Retry(_) => "等待重连".into(),
-            Self::Disconnecting => "正在断开".into(),
-            Self::Failed(_) => "连接异常".into(),
-            Self::Disconnected => format!("待机 · v{}", env!("CARGO_PKG_VERSION")),
+            Self::Connected { buffer_ms, .. } => {
+                if locale.is_english() {
+                    format!("Streaming · {buffer_ms} ms")
+                } else {
+                    format!("实时传输 · {buffer_ms} ms")
+                }
+            }
+            Self::Connecting(..) => locale.pick("正在连接", "Connecting").into(),
+            Self::Retry(_) => locale.pick("等待重连", "Reconnecting").into(),
+            Self::Disconnecting => locale.pick("正在断开", "Disconnecting").into(),
+            Self::Failed(_) => locale.pick("连接异常", "Connection Error").into(),
+            Self::Disconnected => format!(
+                "{} · v{}",
+                locale.pick("待机", "Ready"),
+                env!("CARGO_PKG_VERSION")
+            ),
         }
     }
 
-    fn buffer_summary(&self, config: &Config) -> String {
+    fn buffer_summary(&self, config: &Config, locale: UiLocale) -> String {
+        if locale.is_english() {
+            let saved = match config.buffer_mode {
+                BufferMode::Auto => "Auto buffer".into(),
+                BufferMode::Manual => describe_buffer(config.buffer_mode, config.buffer_ms, locale),
+            };
+            return match self {
+                Self::Connecting(BufferMode::Auto, _) => {
+                    format!("This connection: Auto buffer.\nNext connection: {saved}.")
+                }
+                Self::Connecting(mode, ms) => format!(
+                    "This connection: {}.\nNext connection: {saved}.",
+                    describe_buffer(*mode, *ms, locale)
+                ),
+                Self::Connected {
+                    mode, buffer_ms, ..
+                } => format!(
+                    "Current session · {}\nNext connection: {saved}.",
+                    describe_buffer(*mode, *buffer_ms, locale),
+                ),
+                _ => format!("Next connection: {saved}."),
+            };
+        }
         let saved = match config.buffer_mode {
             BufferMode::Auto => "自动缓冲".into(),
-            BufferMode::Manual => describe_buffer(config.buffer_mode, config.buffer_ms),
+            BufferMode::Manual => describe_buffer(config.buffer_mode, config.buffer_ms, locale),
         };
         match self {
             Self::Connecting(BufferMode::Auto, _) => {
@@ -116,20 +152,26 @@ impl Connection {
             }
             Self::Connecting(mode, ms) => format!(
                 "本次连接使用{}。\n下次连接使用{saved}。",
-                describe_buffer(*mode, *ms)
+                describe_buffer(*mode, *ms, locale)
             ),
             Self::Connected {
                 mode, buffer_ms, ..
             } => format!(
                 "当前会话 · {}\n下次连接使用{saved}。",
-                describe_buffer(*mode, *buffer_ms),
+                describe_buffer(*mode, *buffer_ms, locale),
             ),
             _ => format!("下次连接使用{saved}。"),
         }
     }
 }
 
-fn describe_buffer(mode: BufferMode, ms: u32) -> String {
+fn describe_buffer(mode: BufferMode, ms: u32, locale: UiLocale) -> String {
+    if locale.is_english() {
+        return match mode {
+            BufferMode::Auto => format!("Auto buffer {ms} ms"),
+            BufferMode::Manual => format!("Manual buffer {ms} ms"),
+        };
+    }
     match mode {
         BufferMode::Auto => format!("自动缓冲 {ms} ms"),
         BufferMode::Manual => format!("手动缓冲 {ms} ms"),
@@ -156,6 +198,7 @@ impl Job {
             .map_err(|_| anyhow::anyhow!("stream worker panicked during tray cleanup"))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start(
         root: PathBuf,
         log: Log,
@@ -164,6 +207,7 @@ impl Job {
         first_device: Option<Device>,
         next_buffer: Arc<Mutex<(BufferMode, u32)>>,
         scan: Scan,
+        locale: UiLocale,
     ) -> Result<Self> {
         let target = config.target.clone().context("no HomePod selected")?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -177,7 +221,7 @@ impl Job {
                 let status = |connection: Connection| {
                     log.write(format!(
                         "{} · {} {}",
-                        connection.label(),
+                        connection.label(locale),
                         target,
                         connection.detail()
                     ));
@@ -186,7 +230,10 @@ impl Job {
                 let credentials = match state::load_credentials(&root, &target) {
                     Ok(credentials) => credentials,
                     Err(error) => {
-                        status(Connection::Failed(format!("读取配对失败 · {error:#}")));
+                        status(Connection::Failed(format!(
+                            "{} · {error:#}",
+                            locale.pick("读取配对失败", "Failed to load pairing")
+                        )));
                         return;
                     }
                 };
@@ -233,7 +280,13 @@ impl Job {
                                     let buffer_ms = match event {
                                         StreamEvent::Ready(ms) => {
                                             connected_at.set(Some(Instant::now()));
-                                            log.write(format!("已连接 · 正在发送音频 · {target}"));
+                                            log.write(format!(
+                                                "{} · {target}",
+                                                locale.pick(
+                                                    "已连接 · 正在发送音频",
+                                                    "Connected · Streaming audio"
+                                                )
+                                            ));
                                             ms
                                         }
                                         StreamEvent::Buffer(ms) => ms,
@@ -258,7 +311,12 @@ impl Job {
                     if error.is::<Authorization>() {
                         log.write(format!("AirPlay pairing stopped: {error:#}"));
                         status(Connection::Failed(
-                            "需要接收端允许的 AirPlay 配对 · 见日志与 pair 命令".into(),
+                            locale
+                                .pick(
+                                    "需要接收端允许的 AirPlay 配对 · 见日志与 pair 命令",
+                                    "AirPlay pairing required · See log and pair command",
+                                )
+                                .into(),
                         ));
                         return;
                     }
@@ -273,14 +331,20 @@ impl Job {
                         retry = Duration::from_secs(2);
                     }
                     let message = if error.is::<Busy>() {
-                        "设备正在播放，等待空闲".to_string()
+                        locale
+                            .pick(
+                                "设备正在播放，等待空闲",
+                                "Receiver is busy, waiting for idle",
+                            )
+                            .to_string()
                     } else {
-                        format!("连接中断 · {error:#}")
+                        format!("{} · {error:#}", locale.pick("连接中断", "Connection lost"))
                     };
-                    status(Connection::Retry(format!(
-                        "{message}，{} 秒后重试",
-                        retry.as_secs()
-                    )));
+                    status(Connection::Retry(if locale.is_english() {
+                        format!("{message}, retrying in {} s", retry.as_secs())
+                    } else {
+                        format!("{message}，{} 秒后重试", retry.as_secs())
+                    }));
                     trace.event(Phase::RetryScheduled, Some(retry));
                     let until = Instant::now() + retry;
                     while Instant::now() < until
@@ -362,6 +426,7 @@ pub fn run(state: &State, config: Config, show_window: bool) -> Result<()> {
         config,
         show_window,
         Arc::new(|| discovery::scan(crate::SCAN_TIME)),
+        UiLocale::from_env(),
         #[cfg(test)]
         None,
     )
@@ -372,25 +437,48 @@ fn run_with_scan(
     mut config: Config,
     show_window: bool,
     scan: Scan,
+    locale: UiLocale,
     #[cfg(test)] menu_commands: Option<mpsc::Sender<tests::MenuCommands>>,
 ) -> Result<()> {
     unsafe { SetProcessDPIAware() };
-    let window = MainWindow::new(&state.root, &config, state.log.clone())?;
+    let window = MainWindow::new(&state.root, &config, state.log.clone(), locale)?;
     let menu = Menu::new();
-    let status = MenuItem::new("已断开", false, None);
-    let open = MenuItem::new("打开主窗口", true, None);
-    let refresh_item = MenuItem::new("刷新设备", true, None);
-    let disconnect = MenuItem::new("断开", false, None);
-    let auto = CheckMenuItem::new("启动此程序时自动连接", true, config.auto_connect, None);
-    let retry = CheckMenuItem::new("断线重连", true, config.reconnect, None);
-    let logs = MenuItem::new("打开日志目录", true, None);
-    let mark = MenuItem::new("标记刚才的断音", state.trace.enabled(), None);
-    let report = MenuItem::new("查看断音诊断摘要", true, None);
-    let quit = MenuItem::new("退出", true, None);
+    let status = MenuItem::new(locale.pick("已断开", "Disconnected"), false, None);
+    let open = MenuItem::new(locale.pick("打开主窗口", "Open Main Window"), true, None);
+    let refresh_item = MenuItem::new(locale.pick("刷新设备", "Refresh Devices"), true, None);
+    let disconnect = MenuItem::new(locale.pick("断开", "Disconnect"), false, None);
+    let auto = CheckMenuItem::new(
+        locale.pick("启动此程序时自动连接", "Auto-connect on launch"),
+        true,
+        config.auto_connect,
+        None,
+    );
+    let retry = CheckMenuItem::new(
+        locale.pick("断线重连", "Auto-reconnect on drop"),
+        true,
+        config.reconnect,
+        None,
+    );
+    let logs = MenuItem::new(locale.pick("打开日志目录", "Open Logs Folder"), true, None);
+    let mark = MenuItem::new(
+        locale.pick("标记刚才的断音", "Mark Recent Dropout"),
+        state.trace.enabled(),
+        None,
+    );
+    let report = MenuItem::new(
+        locale.pick("查看断音诊断摘要", "View Dropout Summary"),
+        true,
+        None,
+    );
+    let quit = MenuItem::new(locale.pick("退出", "Quit"), true, None);
     let mut rooms = RoomMenu {
-        submenu: Submenu::new("连接到 HomePod", true),
+        submenu: Submenu::new(locale.pick("连接到 HomePod", "Connect to HomePod"), true),
         items: Vec::new(),
-        empty: MenuItem::new("尚未发现 HomePod", false, None),
+        empty: MenuItem::new(
+            locale.pick("尚未发现 HomePod", "No HomePods Found"),
+            false,
+            None,
+        ),
     };
     rooms.submenu.append(&rooms.empty)?;
     menu.append_items(&[
@@ -450,11 +538,18 @@ fn run_with_scan(
     let mut pending = None;
     let mut connection = Connection::Disconnected;
     let mut target_name = None;
-    let mut discovery_status = "正在搜索 HomePod…";
+    let mut discovery_status = locale.pick("正在搜索 HomePod…", "Scanning for HomePods…");
     let mut diag_note = if state.trace.enabled() {
-        "本地滚动记录 · 不采集音频".to_string()
+        locale
+            .pick(
+                "本地滚动记录 · 不采集音频",
+                "Local rolling log · No audio saved",
+            )
+            .to_string()
     } else {
-        "断音诊断暂不可用".to_string()
+        locale
+            .pick("断音诊断暂不可用", "Dropout diagnostics unavailable")
+            .to_string()
     };
     let mut dirty = true;
     let mut mark_result = None;
@@ -494,7 +589,8 @@ fn run_with_scan(
                                 refresh(scan.clone(), updates.clone())?;
                                 scanning = true;
                                 refresh_item.set_enabled(false);
-                                discovery_status = "正在搜索 HomePod…";
+                                discovery_status =
+                                    locale.pick("正在搜索 HomePod…", "Scanning for HomePods…");
                                 dirty = true;
                             }
                         }
@@ -545,12 +641,18 @@ fn run_with_scan(
                                 match state.trace.mark(diagnostics::utc_ms()) {
                                     Ok(result) => {
                                         mark_result = Some(result);
-                                        mark.set_text("正在保存断音标记…");
-                                        diag_note = "正在保存断音标记…".into();
+                                        let msg = locale
+                                            .pick("正在保存断音标记…", "Saving dropout marker…");
+                                        mark.set_text(msg);
+                                        diag_note = msg.into();
                                     }
                                     Err(error) => {
-                                        mark.set_text(format!("保存失败 · {error}"));
-                                        diag_note = format!("保存失败 · {error}");
+                                        let msg = format!(
+                                            "{} · {error}",
+                                            locale.pick("保存失败", "Save failed")
+                                        );
+                                        mark.set_text(&msg);
+                                        diag_note = msg;
                                     }
                                 }
                                 dirty = true;
@@ -561,12 +663,20 @@ fn run_with_scan(
                                 match state.trace.report() {
                                     Ok(result) => {
                                         report_result = Some(result);
-                                        report.set_text("正在生成断音诊断摘要…");
-                                        diag_note = "正在生成断音诊断摘要…".into();
+                                        let msg = locale.pick(
+                                            "正在生成断音诊断摘要…",
+                                            "Generating dropout summary…",
+                                        );
+                                        report.set_text(msg);
+                                        diag_note = msg.into();
                                     }
                                     Err(error) => {
-                                        report.set_text(format!("生成失败 · {error}"));
-                                        diag_note = format!("生成失败 · {error}");
+                                        let msg = format!(
+                                            "{} · {error}",
+                                            locale.pick("生成失败", "Generation failed")
+                                        );
+                                        report.set_text(&msg);
+                                        diag_note = msg;
                                     }
                                 }
                                 dirty = true;
@@ -575,7 +685,10 @@ fn run_with_scan(
                         Action::OpenLogs => {
                             if let Err(error) = open_logs(state) {
                                 state.log.write(format!("open diagnostic folder: {error}"));
-                                diag_note = format!("打开日志失败 · {error}");
+                                diag_note = format!(
+                                    "{} · {error}",
+                                    locale.pick("打开日志失败", "Could not open logs")
+                                );
                                 dirty = true;
                             }
                         }
@@ -584,7 +697,10 @@ fn run_with_scan(
                             updated.buffer_mode = window.buffer_mode();
                             if updated.buffer_mode == BufferMode::Manual {
                                 let Some(value) = window.buffer_value() else {
-                                    window.save_feedback("请输入 15–400 ms 之间的整数。");
+                                    window.save_feedback(locale.pick(
+                                        "请输入 15–400 ms 之间的整数。",
+                                        "Enter a whole number between 15 and 400 ms.",
+                                    ));
                                     continue;
                                 };
                                 updated.buffer_ms = value;
@@ -597,11 +713,17 @@ fn run_with_scan(
                                         .unwrap_or_else(|error| error.into_inner()) =
                                         (config.buffer_mode, config.buffer_ms);
                                     window.restore_manual_value(config.buffer_ms);
-                                    window.save_feedback("已保存，下次连接生效。");
+                                    window.save_feedback(locale.pick(
+                                        "已保存，下次连接生效。",
+                                        "Saved. Takes effect on next connection.",
+                                    ));
                                     dirty = true;
                                 }
                                 Err(error) => {
-                                    window.save_feedback("保存失败，请查看日志后重试。");
+                                    window.save_feedback(locale.pick(
+                                        "保存失败，请查看日志后重试。",
+                                        "Failed to save. Check the log and try again.",
+                                    ));
                                     state.log.write(format!("save network buffer: {error:#}"));
                                 }
                             }
@@ -638,16 +760,25 @@ fn run_with_scan(
                         }
                         rooms.replace(devices, config.target.as_deref())?;
                         discovery_status = if rooms.items.is_empty() {
-                            "尚未发现 HomePod。可点击刷新或从托盘菜单重新扫描。"
+                            locale.pick(
+                                "尚未发现 HomePod。可点击刷新或从托盘菜单重新扫描。",
+                                "No HomePods found. Click Refresh or rescan from the tray menu.",
+                            )
                         } else {
-                            "可在下方列表或托盘菜单选择 HomePod。"
+                            locale.pick(
+                                "可在下方列表或托盘菜单选择 HomePod。",
+                                "Select a HomePod below or from the system tray menu.",
+                            )
                         };
                         device
                     }
                     Err(error) => {
                         discovery_result = "failed";
                         state.log.write(format!("mDNS discovery failed: {error:#}"));
-                        discovery_status = "搜索失败 · 请查看日志。";
+                        discovery_status = locale.pick(
+                            "搜索失败 · 请查看日志。",
+                            "Discovery failed · Check diagnostics log.",
+                        );
                         None
                     }
                 };
@@ -662,10 +793,15 @@ fn run_with_scan(
                             device,
                             next_buffer.clone(),
                             scan.clone(),
+                            locale,
                         )?);
                         connection = Connection::Connecting(config.buffer_mode, config.buffer_ms);
                     } else {
-                        connection = Connection::Failed("未发现已选择的 HomePod。".into());
+                        connection = Connection::Failed(
+                            locale
+                                .pick("未发现已选择的 HomePod。", "Saved HomePod was not found.")
+                                .into(),
+                        );
                     }
                 }
                 auto_pending = false;
@@ -689,7 +825,14 @@ fn run_with_scan(
                     let joined = completed.worker.join();
                     if joined.is_err() {
                         let _ = state.log.lifecycle("STREAM worker exit reason=panic");
-                        connection = Connection::Failed("连接任务异常退出 · 请查看日志。".into());
+                        connection = Connection::Failed(
+                            locale
+                                .pick(
+                                    "连接任务异常退出 · 请查看日志。",
+                                    "Streaming worker exited unexpectedly · Check diagnostics log.",
+                                )
+                                .into(),
+                        );
                     } else if stopped {
                         connection = Connection::Disconnected;
                     }
@@ -709,7 +852,7 @@ fn run_with_scan(
                     refresh(scan.clone(), updates.clone())?;
                     scanning = true;
                     refresh_item.set_enabled(false);
-                    discovery_status = "正在搜索 HomePod…";
+                    discovery_status = locale.pick("正在搜索 HomePod…", "Scanning for HomePods…");
                     dirty = true;
                 } else if event.id == *disconnect.id() {
                     disconnect_requested = true;
@@ -731,12 +874,15 @@ fn run_with_scan(
                     match state.trace.mark(diagnostics::utc_ms()) {
                         Ok(result) => {
                             mark_result = Some(result);
-                            mark.set_text("正在保存断音标记…");
-                            diag_note = "正在保存断音标记…".into();
+                            let msg = locale.pick("正在保存断音标记…", "Saving dropout marker…");
+                            mark.set_text(msg);
+                            diag_note = msg.into();
                         }
                         Err(error) => {
-                            mark.set_text(format!("保存失败 · {error}"));
-                            diag_note = format!("保存失败 · {error}");
+                            let msg =
+                                format!("{} · {error}", locale.pick("保存失败", "Save failed"));
+                            mark.set_text(&msg);
+                            diag_note = msg;
                         }
                     }
                     dirty = true;
@@ -744,12 +890,18 @@ fn run_with_scan(
                     match state.trace.report() {
                         Ok(result) => {
                             report_result = Some(result);
-                            report.set_text("正在生成断音诊断摘要…");
-                            diag_note = "正在生成断音诊断摘要…".into();
+                            let msg =
+                                locale.pick("正在生成断音诊断摘要…", "Generating dropout summary…");
+                            report.set_text(msg);
+                            diag_note = msg.into();
                         }
                         Err(error) => {
-                            report.set_text(format!("生成失败 · {error}"));
-                            diag_note = format!("生成失败 · {error}");
+                            let msg = format!(
+                                "{} · {error}",
+                                locale.pick("生成失败", "Generation failed")
+                            );
+                            report.set_text(&msg);
+                            diag_note = msg;
                         }
                     }
                     dirty = true;
@@ -774,15 +926,26 @@ fn run_with_scan(
                     dirty = true;
                 }
             }
-            if let Some(result) = diagnostic_result(&mut mark_result) {
+            if let Some(result) = diagnostic_result(&mut mark_result, locale) {
                 match &result {
                     Ok(()) => {
-                        mark.set_text("已保存 · 再次标记断音");
-                        diag_note = "已保存断音标记 · 约 30 秒后可看完整摘要".into();
+                        mark.set_text(
+                            locale.pick("已保存 · 再次标记断音", "Saved · Mark Another Dropout"),
+                        );
+                        diag_note = locale
+                            .pick(
+                                "已保存断音标记 · 约 30 秒后可看完整摘要",
+                                "Marker saved · Full summary ready in ~30 s",
+                            )
+                            .into();
                     }
                     Err(error) => {
-                        mark.set_text(format!("标记未确认 · {error}"));
-                        diag_note = format!("标记未确认 · {error}");
+                        let msg = format!(
+                            "{} · {error}",
+                            locale.pick("标记未确认", "Marker unconfirmed")
+                        );
+                        mark.set_text(&msg);
+                        diag_note = msg;
                     }
                 }
                 if let Some((reply, marked_at_ms)) = control_mark.take() {
@@ -790,8 +953,8 @@ fn run_with_scan(
                 }
                 dirty = true;
             }
-            if let Some(result) = diagnostic_result(&mut report_result) {
-                report.set_text("查看断音诊断摘要");
+            if let Some(result) = diagnostic_result(&mut report_result, locale) {
+                report.set_text(locale.pick("查看断音诊断摘要", "View Dropout Summary"));
                 let opened = result.and_then(|()| {
                     if !cfg!(test) {
                         Command::new(windows_program(GetSystemDirectoryW, "notepad.exe")?)
@@ -804,10 +967,18 @@ fn run_with_scan(
                     Ok(())
                 });
                 match &opened {
-                    Ok(()) => diag_note = "已打开断音诊断摘要".into(),
+                    Ok(()) => {
+                        diag_note = locale
+                            .pick("已打开断音诊断摘要", "Diagnostic summary opened")
+                            .into();
+                    }
                     Err(error) => {
-                        report.set_text(format!("摘要未打开 · {error}"));
-                        diag_note = format!("摘要未打开 · {error}");
+                        let msg = format!(
+                            "{} · {error}",
+                            locale.pick("摘要未打开", "Could not open summary")
+                        );
+                        report.set_text(&msg);
+                        diag_note = msg;
                     }
                 }
                 if let Some(reply) = control_report.take() {
@@ -837,6 +1008,7 @@ fn run_with_scan(
                     Some(device),
                     next_buffer.clone(),
                     scan.clone(),
+                    locale,
                 )?);
                 connection = Connection::Connecting(config.buffer_mode, config.buffer_ms);
                 dirty = true;
@@ -873,7 +1045,8 @@ fn run_with_scan(
                                 refresh(scan.clone(), updates.clone())?;
                                 scanning = true;
                                 refresh_item.set_enabled(false);
-                                discovery_status = "正在搜索 HomePod…";
+                                discovery_status =
+                                    locale.pick("正在搜索 HomePod…", "Scanning for HomePods…");
                                 dirty = true;
                             }
                             json!({ "scanning": scanning })
@@ -947,7 +1120,10 @@ fn run_with_scan(
                                     .unwrap_or_else(|error| error.into_inner()) =
                                     (config.buffer_mode, config.buffer_ms);
                                 window.sync_buffer(&config);
-                                window.save_feedback("已保存，下次连接生效。");
+                                window.save_feedback(locale.pick(
+                                    "已保存，下次连接生效。",
+                                    "Saved. Takes effect on next connection.",
+                                ));
                                 dirty = true;
                             }
                             json!({ "mode": config.buffer_mode, "manual_ms": config.buffer_ms })
@@ -997,8 +1173,9 @@ fn run_with_scan(
                             let at = diagnostics::utc_ms();
                             mark_result = Some(state.trace.mark(at)?);
                             control_mark = Some((reply.clone(), at));
-                            mark.set_text("正在保存断音标记…");
-                            diag_note = "正在保存断音标记…".into();
+                            let msg = locale.pick("正在保存断音标记…", "Saving dropout marker…");
+                            mark.set_text(msg);
+                            diag_note = msg.into();
                             dirty = true;
                             return Ok(None);
                         }
@@ -1009,8 +1186,10 @@ fn run_with_scan(
                             );
                             report_result = Some(state.trace.report()?);
                             control_report = Some(reply.clone());
-                            report.set_text("正在生成断音诊断摘要…");
-                            diag_note = "正在生成断音诊断摘要…".into();
+                            let msg =
+                                locale.pick("正在生成断音诊断摘要…", "Generating dropout summary…");
+                            report.set_text(msg);
+                            diag_note = msg.into();
                             dirty = true;
                             return Ok(None);
                         }
@@ -1047,8 +1226,8 @@ fn run_with_scan(
                 let target = target_name
                     .as_deref()
                     .or(config.target.as_deref())
-                    .unwrap_or("未选择");
-                let label = connection.label();
+                    .unwrap_or(locale.pick("未选择", "None selected"));
+                let label = connection.label(locale);
                 let detail = if matches!(connection, Connection::Disconnected) {
                     discovery_status
                 } else {
@@ -1070,14 +1249,14 @@ fn run_with_scan(
                         DeviceRow {
                             id: device.id.clone(),
                             name: device.name.clone(),
-                            model_label: friendly_model(&device.model),
+                            model_label: friendly_model(&device.model, locale),
                             is_target,
                             is_connected: is_target && is_connected,
                         }
                     })
                     .collect();
-                let buffer_summary = connection.buffer_summary(&config);
-                let header_pill = connection.header_pill();
+                let buffer_summary = connection.buffer_summary(&config, locale);
+                let header_pill = connection.header_pill(locale);
                 window.render(&ViewState {
                     target,
                     status: label,
@@ -1102,7 +1281,7 @@ fn run_with_scan(
                     } => {
                         format!(
                             "{label} · {} · {target}",
-                            describe_buffer(*mode, *buffer_ms)
+                            describe_buffer(*mode, *buffer_ms, locale)
                         )
                     }
                     _ => format!("{label} · {target}"),
@@ -1187,21 +1366,37 @@ fn open_logs(state: &State) -> Result<()> {
     Ok(())
 }
 
-fn diagnostic_result(pending: &mut Option<mpsc::Receiver<Result<()>>>) -> Option<Result<()>> {
+fn diagnostic_result(
+    pending: &mut Option<mpsc::Receiver<Result<()>>>,
+    locale: UiLocale,
+) -> Option<Result<()>> {
     let result = match pending.as_ref()?.try_recv() {
         Ok(result) => result,
         Err(mpsc::TryRecvError::Empty) => return None,
-        Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("诊断任务已退出")),
+        Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!(
+            "{}",
+            locale.pick("诊断任务已退出", "Diagnostics worker exited")
+        )),
     };
     pending.take();
     Some(result)
 }
 
-fn friendly_model(model: &str) -> String {
+fn friendly_model(model: &str, locale: UiLocale) -> String {
     match model {
-        "AudioAccessory1,1" | "AudioAccessory1,2" => "HomePod (第 1 代) · AirPlay 2".into(),
+        "AudioAccessory1,1" | "AudioAccessory1,2" => locale
+            .pick(
+                "HomePod (第 1 代) · AirPlay 2",
+                "HomePod (1st gen) · AirPlay 2",
+            )
+            .into(),
         "AudioAccessory5,1" => "HomePod mini · AirPlay 2".into(),
-        "AudioAccessory6,1" => "HomePod (第 2 代) · AirPlay 2".into(),
+        "AudioAccessory6,1" => locale
+            .pick(
+                "HomePod (第 2 代) · AirPlay 2",
+                "HomePod (2nd gen) · AirPlay 2",
+            )
+            .into(),
         m if m.starts_with("AudioAccessory") => "HomePod · AirPlay 2".into(),
         other => format!("{other} · AirPlay 2"),
     }

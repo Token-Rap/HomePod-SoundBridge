@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows_sys::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
     DWMWCP_ROUND, DwmSetWindowAttribute,
@@ -19,10 +19,10 @@ use windows_sys::Win32::Graphics::Gdi::{
     CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
     DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
     DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_BOLD, FW_NORMAL,
-    FillRect, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, InvalidateRect, LineTo, MoveToEx,
-    NULL_PEN, OUT_TT_PRECIS, PAINTSTRUCT, PS_SOLID, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
-    RoundRect, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetDIBitsToDevice, SetTextColor,
-    TRANSPARENT,
+    FillRect, GetStockObject, GetTextExtentPoint32W, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN,
+    InvalidateRect, LineTo, MoveToEx, NULL_PEN, OUT_TT_PRECIS, PAINTSTRUCT, PS_SOLID,
+    RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow, RoundRect, SRCCOPY, SelectObject, SetBkColor,
+    SetBkMode, SetDIBitsToDevice, SetTextColor, TRANSPARENT,
 };
 use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX, SS_RIGHT};
 use windows_sys::Win32::UI::Controls::{
@@ -133,6 +133,46 @@ impl ButtonKind {
             4 => Self::DangerSoft,
             5 => Self::TealSoft,
             _ => Self::Subtle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiLocale {
+    #[default]
+    Zh,
+    En,
+}
+
+impl UiLocale {
+    pub fn from_env() -> Self {
+        match std::env::var("SOUNDBRIDGE_LANG") {
+            Ok(value) => Self::parse(&value),
+            Err(_) => Self::Zh,
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        let normalized = value.trim().to_ascii_lowercase();
+        if normalized == "en"
+            || normalized.starts_with("en-")
+            || normalized.starts_with("en_")
+            || normalized == "english"
+        {
+            Self::En
+        } else {
+            Self::Zh
+        }
+    }
+
+    pub const fn is_english(self) -> bool {
+        matches!(self, Self::En)
+    }
+
+    pub const fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
+        match self {
+            Self::Zh => zh,
+            Self::En => en,
         }
     }
 }
@@ -389,8 +429,13 @@ struct Fonts {
 }
 
 impl Fonts {
-    fn new(dpi: u32) -> Self {
+    fn new(dpi: u32, locale: UiLocale) -> Self {
         let scale = |px: i32| -(px * dpi as i32 / 96);
+        let family = if locale.is_english() {
+            w!("Segoe UI")
+        } else {
+            w!("Microsoft YaHei UI")
+        };
         let make = |px: i32, weight: i32| unsafe {
             CreateFontW(
                 scale(px),
@@ -406,7 +451,7 @@ impl Fonts {
                 CLIP_DEFAULT_PRECIS.into(),
                 CLEARTYPE_QUALITY.into(),
                 (DEFAULT_PITCH | FF_SWISS) as u32,
-                w!("Microsoft YaHei UI"),
+                family,
             )
         };
         Self {
@@ -472,6 +517,7 @@ impl Drop for Brushes {
 struct WindowContext {
     activation: u32,
     dpi: u32,
+    locale: UiLocale,
     log: Log,
     session_ending: Cell<bool>,
     fonts: Fonts,
@@ -526,7 +572,7 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    pub fn new(root: &Path, config: &Config, log: Log) -> Result<Self> {
+    pub fn new(root: &Path, config: &Config, log: Log, locale: UiLocale) -> Result<Self> {
         let activation = activation_message(root)?;
         let dpi = unsafe { GetDpiForSystem() }.max(96);
         let scale = |px: i32| px * dpi as i32 / 96;
@@ -639,14 +685,19 @@ impl MainWindow {
         let context = Box::new(WindowContext {
             activation,
             dpi,
+            locale,
             log,
             session_ending: Cell::new(false),
-            fonts: Fonts::new(dpi),
+            fonts: Fonts::new(dpi, locale),
             brushes: Brushes::new(),
             logo_size,
             logo_bgrx,
             tone: Cell::new(StatusTone::Idle),
-            header_pill: RefCell::new(format!("待机 · v{}", env!("CARGO_PKG_VERSION"))),
+            header_pill: RefCell::new(format!(
+                "{} · v{}",
+                locale.pick("待机", "Ready"),
+                env!("CARGO_PKG_VERSION")
+            )),
             manual_enabled: Cell::new(config.buffer_mode == BufferMode::Manual),
             save_feedback_error: Cell::new(false),
             devices: RefCell::new(Vec::new()),
@@ -752,7 +803,7 @@ impl MainWindow {
             [42, 86, 336, 24],
         )?;
         window.disconnect = make_button(
-            "断开",
+            locale.pick("断开", "Disconnect"),
             DISCONNECT,
             ButtonKind::DangerSoft,
             [392, 84, 92, 30],
@@ -779,30 +830,38 @@ impl MainWindow {
         // Card 2: Discovered Receivers (y = 196..394)
         create(
             w!("Static"),
-            "发现的设备",
+            locale.pick("发现的设备", "Discovered Devices"),
             SS_NOPREFIX,
             0,
             SECTION_LABEL,
             fonts.section,
-            [36, 210, 86, 20],
+            if locale.is_english() {
+                [36, 210, 140, 20]
+            } else {
+                [36, 210, 86, 20]
+            },
         )?;
         window.devices_meta = create(
             w!("Static"),
-            "正在扫描本地网络…",
+            locale.pick("正在扫描本地网络…", "Scanning network…"),
             SS_NOPREFIX | SS_ENDELLIPSIS,
             0,
             DEVICES_META_LABEL,
             fonts.small,
-            [126, 212, 184, 18],
+            if locale.is_english() {
+                [180, 212, 136, 18]
+            } else {
+                [126, 212, 184, 18]
+            },
         )?;
         window.refresh_btn = make_button(
-            "刷新",
+            locale.pick("刷新", "Refresh"),
             REFRESH_DEVICES,
             ButtonKind::Secondary,
             [322, 206, 74, 28],
         )?;
         window.connect_btn = make_button(
-            "连接",
+            locale.pick("连接", "Connect"),
             CONNECT_DEVICE,
             ButtonKind::Primary,
             [404, 206, 80, 28],
@@ -831,32 +890,53 @@ impl MainWindow {
         // Card 3: Network Buffer & Connection Options (y = 406..570)
         create(
             w!("Static"),
-            "网络缓冲与连接选项",
+            locale.pick("网络缓冲与连接选项", "Network Buffer & Connection"),
             SS_NOPREFIX,
             0,
             SECTION_LABEL,
             fonts.section,
-            [36, 418, 160, 20],
+            if locale.is_english() {
+                [36, 418, 224, 20]
+            } else {
+                [36, 418, 160, 20]
+            },
         )?;
         create(
             w!("Static"),
-            "手动范围 15–400 ms",
+            locale.pick("手动范围 15–400 ms", "Manual range 15–400 ms"),
             SS_NOPREFIX | SS_RIGHT,
             0,
             MUTED_LABEL,
             fonts.small,
-            [334, 420, 150, 18],
+            if locale.is_english() {
+                [314, 420, 170, 18]
+            } else {
+                [334, 420, 150, 18]
+            },
         )?;
         let auto = config.buffer_mode == BufferMode::Auto;
-        window.auto_buffer = make_checkbox("自动调整", AUTO_BUFFER, auto, [36, 448, 96, 24])?;
+        window.auto_buffer = make_checkbox(
+            locale.pick("自动调整", "Auto buffer"),
+            AUTO_BUFFER,
+            auto,
+            if locale.is_english() {
+                [36, 448, 98, 24]
+            } else {
+                [36, 448, 96, 24]
+            },
+        )?;
         create(
             w!("Static"),
-            "手动值",
+            locale.pick("手动值", "Manual"),
             SS_NOPREFIX,
             0,
             MUTED_LABEL,
             fonts.body,
-            [140, 451, 46, 20],
+            if locale.is_english() {
+                [138, 451, 46, 20]
+            } else {
+                [140, 451, 46, 20]
+            },
         )?;
         window.buffer = create(
             w!("Edit"),
@@ -877,7 +957,16 @@ impl MainWindow {
             fonts.body,
             [270, 451, 28, 20],
         )?;
-        make_button("保存缓冲", SAVE, ButtonKind::TealSoft, [388, 444, 96, 30])?;
+        make_button(
+            locale.pick("保存缓冲", "Save Buffer"),
+            SAVE,
+            ButtonKind::TealSoft,
+            if locale.is_english() {
+                [384, 444, 100, 30]
+            } else {
+                [388, 444, 96, 30]
+            },
+        )?;
         window.buffer_status = create(
             w!("Static"),
             "",
@@ -897,54 +986,85 @@ impl MainWindow {
             [36, 514, 448, 18],
         )?;
         window.auto_connect = make_checkbox(
-            "启动时自动连接",
+            locale.pick("启动时自动连接", "Auto-connect on launch"),
             AUTO_CONNECT,
             config.auto_connect,
-            [36, 540, 144, 24],
+            if locale.is_english() {
+                [36, 540, 188, 24]
+            } else {
+                [36, 540, 144, 24]
+            },
         )?;
         window.reconnect = make_checkbox(
-            "断线自动重连",
+            locale.pick("断线自动重连", "Auto-reconnect on drop"),
             RECONNECT,
             config.reconnect,
-            [196, 540, 136, 24],
+            if locale.is_english() {
+                [234, 540, 190, 24]
+            } else {
+                [196, 540, 136, 24]
+            },
         )?;
 
         // Card 4: Dropout Diagnostics (y = 582..652)
         create(
             w!("Static"),
-            "断音诊断",
+            locale.pick("断音诊断", "Dropout Diagnostics"),
             SS_NOPREFIX,
             0,
             SECTION_LABEL,
             fonts.section,
-            [36, 594, 76, 20],
+            if locale.is_english() {
+                [36, 594, 176, 20]
+            } else {
+                [36, 594, 76, 20]
+            },
         )?;
         window.diag_note = create(
             w!("Static"),
-            "本地滚动记录 · 不采集音频",
+            locale.pick(
+                "本地滚动记录 · 不采集音频",
+                "Local rolling log · No audio saved",
+            ),
             SS_NOPREFIX | SS_ENDELLIPSIS,
             0,
             DIAG_NOTE_LABEL,
             fonts.small,
-            [36, 618, 196, 18],
+            if locale.is_english() {
+                [36, 618, 190, 18]
+            } else {
+                [36, 618, 196, 18]
+            },
         )?;
         window.mark_btn = make_button(
-            "标记断音",
+            locale.pick("标记断音", "Mark Dropout"),
             MARK_DROPOUT,
             ButtonKind::TealSoft,
-            [242, 602, 78, 30],
+            if locale.is_english() {
+                [232, 602, 94, 30]
+            } else {
+                [242, 602, 78, 30]
+            },
         )?;
         window.report_btn = make_button(
-            "诊断摘要",
+            locale.pick("诊断摘要", "Summary"),
             OPEN_SUMMARY,
             ButtonKind::Secondary,
-            [326, 602, 78, 30],
+            if locale.is_english() {
+                [332, 602, 74, 30]
+            } else {
+                [326, 602, 78, 30]
+            },
         )?;
         make_button(
-            "日志目录",
+            locale.pick("日志目录", "Open Logs"),
             OPEN_LOGS,
             ButtonKind::Secondary,
-            [410, 602, 74, 30],
+            if locale.is_english() {
+                [412, 602, 72, 30]
+            } else {
+                [410, 602, 74, 30]
+            },
         )?;
 
         Ok(window)
@@ -1033,19 +1153,40 @@ impl MainWindow {
             }
         };
 
-        set_text(self.target, &format!("当前目标  {}", view.target));
+        let locale = self.context.locale;
+        set_text(
+            self.target,
+            &if locale.is_english() {
+                format!("Target: {}", view.target)
+            } else {
+                format!("当前目标  {}", view.target)
+            },
+        );
         set_text(self.status, view.status);
         let detail = if !view.detail.is_empty() {
             view.detail
         } else {
             match view.tone {
-                StatusTone::Connected => "系统默认播放设备的音频正通过 AirPlay 2 实时传输。",
-                StatusTone::Connecting => "正在与接收端建立 AirPlay 2 加密会话并同步时钟…",
-                StatusTone::Retry => "正在等待自动重连至接收端…",
-                StatusTone::Failed => "请检查网络或配对状态后重试。",
-                StatusTone::Idle => {
-                    "在下方列表选择 HomePod 即可连接，也可通过系统托盘或 CLI 控制。"
-                }
+                StatusTone::Connected => locale.pick(
+                    "系统默认播放设备的音频正通过 AirPlay 2 实时传输。",
+                    "Streaming Windows default playback audio over AirPlay 2.",
+                ),
+                StatusTone::Connecting => locale.pick(
+                    "正在与接收端建立 AirPlay 2 加密会话并同步时钟…",
+                    "Establishing an encrypted AirPlay 2 session and syncing clock…",
+                ),
+                StatusTone::Retry => locale.pick(
+                    "正在等待自动重连至接收端…",
+                    "Waiting to reconnect automatically to the receiver…",
+                ),
+                StatusTone::Failed => locale.pick(
+                    "请检查网络或配对状态后重试。",
+                    "Check your network or AirPlay pairing status and try again.",
+                ),
+                StatusTone::Idle => locale.pick(
+                    "在下方列表选择 HomePod 即可连接，也可通过系统托盘或 CLI 控制。",
+                    "Select a HomePod below to connect, or control via tray menu or CLI.",
+                ),
             }
         };
         set_text(self.detail, detail);
@@ -1053,9 +1194,19 @@ impl MainWindow {
         set_text(self.buffer_status, view.buffer_status);
 
         let meta = if view.scanning {
-            "正在扫描本地网络…".to_string()
+            locale
+                .pick("正在扫描本地网络…", "Scanning network…")
+                .to_string()
         } else if view.devices.is_empty() {
-            "暂未发现可用设备".to_string()
+            locale
+                .pick("暂未发现可用设备", "No devices found")
+                .to_string()
+        } else if locale.is_english() {
+            if view.devices.len() == 1 {
+                "1 HomePod available".to_string()
+            } else {
+                format!("{} HomePods available", view.devices.len())
+            }
         } else {
             format!("{} 台可用 HomePod", view.devices.len())
         };
@@ -1063,9 +1214,9 @@ impl MainWindow {
         set_text(
             self.refresh_btn,
             if view.scanning {
-                "扫描中…"
+                locale.pick("扫描中…", "Scanning…")
             } else {
-                "刷新"
+                locale.pick("刷新", "Refresh")
             },
         );
         unsafe { EnableWindow(self.refresh_btn, (!view.scanning).into()) };
@@ -1107,10 +1258,14 @@ impl MainWindow {
             unsafe {
                 SendMessageW(self.device_list, LB_RESETCONTENT, 0, 0);
                 if devices.is_empty() {
+                    let locale = self.context.locale;
                     let placeholder = wide(if scanning {
-                        "正在搜索局域网中的 HomePod…"
+                        locale.pick(
+                            "正在搜索局域网中的 HomePod…",
+                            "Scanning local network for HomePods…",
+                        )
                     } else {
-                        "尚未发现可用的 HomePod"
+                        locale.pick("尚未发现可用的 HomePod", "No HomePods found")
                     });
                     SendMessageW(
                         self.device_list,
@@ -1175,7 +1330,10 @@ impl MainWindow {
     }
 
     pub fn save_feedback(&self, text: &str) {
-        let is_error = text.contains("请输入") || text.contains("失败");
+        let is_error = text.contains("请输入")
+            || text.contains("失败")
+            || text.contains("Enter ")
+            || text.contains("Failed");
         self.context.save_feedback_error.set(is_error);
         set_text(self.save_status, text);
         unsafe { InvalidateRect(self.save_status, null(), 0) };
@@ -1644,7 +1802,10 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
         SelectObject(mem_dc, ctx.fonts.small);
         SetTextColor(mem_dc, TEXT_MUTED);
         let mut sub_rc = ctx.rect(68, 39, 250, 18);
-        let sub = wide("Windows 系统音频 · AirPlay 2");
+        let sub = wide(ctx.locale.pick(
+            "Windows 系统音频 · AirPlay 2",
+            "Windows System Audio · AirPlay 2",
+        ));
         DrawTextW(
             mem_dc,
             sub.as_ptr(),
@@ -1656,8 +1817,19 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
         // Top-right live status pill.
         let (accent, pill_text_color, pill_bg, pill_border) = ctx.tone.get().colors();
         let pill_text = ctx.header_pill.borrow();
-        let pill_w = ((pill_text.chars().count() as i32) * 9 + 42).clamp(112, 178);
-        let pill_rc = ctx.rect(WINDOW_W - 20 - pill_w, 21, pill_w, 28);
+        SelectObject(mem_dc, ctx.fonts.badge);
+        let pill_wide = wide(&pill_text);
+        let mut text_size = SIZE::default();
+        let text_len = pill_wide.len().saturating_sub(1) as i32;
+        GetTextExtentPoint32W(mem_dc, pill_wide.as_ptr(), text_len, &mut text_size);
+        let pill_w_px = (text_size.cx + ctx.scale(38)).clamp(ctx.scale(104), ctx.scale(196));
+        let pill_right = ctx.scale(WINDOW_W - 20);
+        let pill_rc = RECT {
+            left: pill_right - pill_w_px,
+            top: ctx.scale(21),
+            right: pill_right,
+            bottom: ctx.scale(21 + 28),
+        };
         fill_round_rect(mem_dc, pill_rc, ctx.scale(14), pill_bg, Some(pill_border));
 
         let dot_d = ctx.scale(8);
@@ -1665,7 +1837,6 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
         let dot_y = (pill_rc.top + pill_rc.bottom - dot_d) / 2;
         fill_aa_circle(mem_dc, dot_x, dot_y, dot_d as u32, accent, pill_bg);
 
-        SelectObject(mem_dc, ctx.fonts.badge);
         SetTextColor(mem_dc, pill_text_color);
         let mut label_rc = RECT {
             left: dot_x + dot_d + ctx.scale(7),
@@ -1673,7 +1844,6 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
             right: pill_rc.right - ctx.scale(10),
             bottom: pill_rc.bottom,
         };
-        let pill_wide = wide(&pill_text);
         DrawTextW(
             mem_dc,
             pill_wide.as_ptr(),
@@ -1851,9 +2021,15 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
     let devices = ctx.devices.borrow();
     if devices.is_empty() {
         let msg = wide(if ctx.scanning.get() {
-            "正在搜索局域网中的 HomePod…"
+            ctx.locale.pick(
+                "正在搜索局域网中的 HomePod…",
+                "Scanning local network for HomePods…",
+            )
         } else {
-            "尚未发现可用的 HomePod · 请点击右上角“刷新”"
+            ctx.locale.pick(
+                "尚未发现可用的 HomePod · 请点击右上角“刷新”",
+                "No HomePods found · Click Refresh above",
+            )
         });
         let mut text_rc = rc;
         unsafe {
@@ -1949,7 +2125,7 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
 
     // Right status pill inside the row.
     let right_margin = inner.right - ctx.scale(10);
-    let badge_w = ctx.scale(72);
+    let badge_w = ctx.scale(if ctx.locale.is_english() { 80 } else { 72 });
     let text_right = right_margin - badge_w - ctx.scale(8);
 
     if row.is_connected {
@@ -1973,7 +2149,7 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
                 hdc,
                 ctx.fonts.badge,
                 EMERALD_TEXT,
-                "正在播放",
+                ctx.locale.pick("正在播放", "Playing"),
                 pill_rc,
                 DT_CENTER,
             );
@@ -1999,7 +2175,7 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
                 hdc,
                 ctx.fonts.badge,
                 TEAL_PRIMARY,
-                "上次选择",
+                ctx.locale.pick("上次选择", "Last Used"),
                 pill_rc,
                 DT_CENTER,
             );
@@ -2016,7 +2192,7 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
                 hdc,
                 ctx.fonts.small,
                 TEAL_PRIMARY,
-                "双击连接",
+                ctx.locale.pick("双击连接", "Double-click"),
                 hint_rc,
                 DT_RIGHT,
             );
