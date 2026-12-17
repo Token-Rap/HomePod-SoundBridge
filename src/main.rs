@@ -3,6 +3,8 @@
 mod adaptive;
 mod capture;
 mod channel;
+mod control;
+mod diagnostics;
 mod discovery;
 mod pairing;
 mod state;
@@ -30,14 +32,19 @@ use crate::stream::Source;
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 const SCAN_TIME: Duration = Duration::from_secs(3);
 
-const HELP: &str = "HomePod Cast Rust\n\
+const HELP: &str = "SoundBridge\n\
   (no arguments)                  Open the main window\n\
   tray                            Start in the notification area without a window\n\
+  ctl --help                     Control an already-running SoundBridge tray instance\n\
   discover                       Print discovered AirPlay receivers\n\
   inspect <receiver>             Read receiver status without opening audio\n\
   capture-check                  Check WASAPI loopback for three seconds\n\
   pair <receiver>                Pair using a receiver-issued AirPlay PIN\n\
   stream <receiver>              Send system audio until Ctrl+C\n\
+  diagnose                       Summarize the latest local dropout mark\n\
+  diagnose --last <minutes>      Summarize retained data in the last N minutes\n\
+  diagnose --from-ms <unix-ms> --to-ms <unix-ms>\n\
+                                 Summarize a selected UTC interval\n\
   quiet-test <receiver> --idle-confirmed\n\
                                 Send a short quiet tone after confirming receiver is idle\n\
   --data-dir <path>              Optional leading argument for isolated local state\n\
@@ -80,13 +87,50 @@ fn entry(arguments: &mut Vec<std::ffi::OsString>) -> Result<()> {
         .iter()
         .map(|arg| arg.to_str().context("command arguments must be Unicode"))
         .collect::<Result<Vec<_>>>()?;
+    if args.first() == Some(&"ctl") {
+        if matches!(&args[1..], ["--help" | "-h" | "help"]) {
+            println!("{}", control::HELP);
+            return Ok(());
+        }
+        let request = control::Request::parse(&args[1..])?;
+        let root = data_dir.map_or_else(State::default_root, Ok)?;
+        println!("{}", control::invoke(&root, request)?);
+        return Ok(());
+    }
+    if args.first() == Some(&"diagnose") {
+        use diagnostics::Selection;
+        let selection = match args.as_slice() {
+            ["diagnose"] => Selection::LatestMark,
+            ["diagnose", "--last", minutes] => {
+                let minutes: u64 = minutes.parse().context("invalid duration in minutes")?;
+                ensure!(minutes > 0, "duration must be positive");
+                let to_ms = diagnostics::utc_ms();
+                let from_ms = to_ms.saturating_sub(minutes.saturating_mul(60_000));
+                Selection::Range { from_ms, to_ms }
+            }
+            ["diagnose", "--from-ms", from, "--to-ms", to] => {
+                let from_ms = from
+                    .parse()
+                    .context("invalid start time in Unix milliseconds")?;
+                let to_ms = to
+                    .parse()
+                    .context("invalid end time in Unix milliseconds")?;
+                ensure!(from_ms < to_ms, "the end must follow the start");
+                Selection::Range { from_ms, to_ms }
+            }
+            _ => bail!("Invalid diagnose arguments. Use --help."),
+        };
+        let root = data_dir.map_or_else(State::default_root, Ok)?;
+        print!("{}", diagnostics::summarize(&root, selection)?);
+        return Ok(());
+    }
     match args.as_slice() {
         ["--help" | "-h" | "help"] => {
             println!("{HELP}");
             return Ok(());
         }
         ["--version"] => {
-            println!("HomePod Cast Rust {}", env!("CARGO_PKG_VERSION"));
+            println!("SoundBridge {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         ["discover"] => {
@@ -154,30 +198,48 @@ fn entry(arguments: &mut Vec<std::ffi::OsString>) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
+    state.log.install_panic_hook();
     let result = run_command(&state, &args);
-    state.finish(&result);
-    result
+    let cleanup = state.finish(&result);
+    match (result, cleanup) {
+        (Err(error), Err(cleanup)) => Err(error.context(format!(
+            "exit diagnostics or marker cleanup failed: {cleanup:#}"
+        ))),
+        (Err(error), Ok(())) => Err(error),
+        (Ok(()), cleanup) => {
+            if let Err(error) = cleanup {
+                let _ = writeln!(
+                    io::stderr(),
+                    "exit diagnostics or marker cleanup failed: {error:#}"
+                );
+                std::process::exit(1);
+            }
+            Ok(())
+        }
+    }
+}
+
+fn capture_check(log: &state::Log) -> Result<()> {
+    let capture = capture::Capture::start(log)?;
+    let until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < until && !INTERRUPTED.load(Ordering::Relaxed) {
+        capture.check()?;
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (frames, nonzero, dropped, discontinuities) = capture.counters();
+    let message = format!(
+        "WASAPI loopback opened: frames={frames}, nonzero={nonzero}, debug queue drops={dropped}, discontinuities={discontinuities}"
+    );
+    println!("{message}");
+    log.write(message);
+    Ok(())
 }
 
 fn run_command(state: &State, args: &[&str]) -> Result<()> {
     let config = state.load_config()?;
     match args {
+        ["capture-check"] => capture_check(&state.log),
         [] | ["tray"] => tray::run(state, config, args.is_empty()),
-        ["capture-check"] => {
-            let capture = capture::Capture::start(&state.log)?;
-            let until = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < until && !INTERRUPTED.load(Ordering::Relaxed) {
-                capture.check()?;
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let (frames, nonzero, dropped, discontinuities) = capture.counters();
-            let message = format!(
-                "WASAPI loopback opened: frames={frames}, nonzero={nonzero}, debug queue drops={dropped}, discontinuities={discontinuities}"
-            );
-            println!("{message}");
-            state.log.write(message);
-            Ok(())
-        }
         ["pair", target] => {
             ensure!(
                 io::stdin().is_terminal(),
@@ -208,13 +270,18 @@ fn run_command(state: &State, args: &[&str]) -> Result<()> {
                 );
             }
             let credentials = state::load_credentials(&state.root, &device.id)?;
+            let trace = state.trace.attempt(source.diagnostic_mode(&config));
+            trace.event(diagnostics::Phase::Connecting, None);
             let counters = stream::run(
                 &device,
                 &config,
                 credentials.as_ref(),
                 source,
-                &INTERRUPTED,
-                &state.log,
+                stream::Runtime {
+                    stop: &INTERRUPTED,
+                    log: &state.log,
+                    trace: &trace,
+                },
                 |event| {
                     if let stream::StreamEvent::Ready(_) = event {
                         println!("AirPlay control session accepted by {}", device.name);
@@ -242,7 +309,7 @@ pub fn find_device(target: &str) -> Result<Device> {
     select_device(discovery::scan(SCAN_TIME)?, target)
 }
 
-fn select_device(devices: Vec<Device>, target: &str) -> Result<Device> {
+fn select_device(devices: impl IntoIterator<Item = Device>, target: &str) -> Result<Device> {
     let mut matches = devices
         .into_iter()
         .filter(|device| device.id.eq_ignore_ascii_case(target) || device.name == target);

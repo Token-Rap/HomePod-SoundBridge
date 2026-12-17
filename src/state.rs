@@ -1,6 +1,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::windows::fs::OpenOptionsExt;
+use std::panic::PanicHookInfo;
 use std::path::{Path, PathBuf};
 use std::process;
 use std::ptr::{null, null_mut};
@@ -15,8 +16,11 @@ use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Cryptography::{
     CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
 };
+use windows_sys::Win32::System::JobObjects::IsProcessInJob;
+use windows_sys::Win32::System::Threading::GetCurrentProcess;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::diagnostics::{Phase, Trace};
 use crate::pairing::Credentials;
 
 const LOG_LIMIT: u64 = 4 * 1024 * 1024;
@@ -24,40 +28,101 @@ pub const BUFFER_MS: std::ops::RangeInclusive<u32> = 15..=400;
 pub const DEFAULT_BUFFER_MS: u32 = 60;
 
 #[derive(Clone)]
-pub struct Log(Arc<Mutex<PathBuf>>);
+pub struct Log(Arc<LogFile>);
+
+struct LogFile {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
 
 impl Log {
+    fn new(path: PathBuf) -> Self {
+        Self(Arc::new(LogFile {
+            path,
+            lock: Mutex::new(()),
+        }))
+    }
+
     #[cfg(test)]
     pub fn for_path(path: PathBuf) -> Self {
-        Self(Arc::new(Mutex::new(path)))
+        Self::new(path)
     }
 
     pub fn write(&self, message: impl AsRef<str>) {
-        if let Ok(path) = self.0.lock() {
-            let _ = append_log(&path, message.as_ref());
-        }
+        let _ = self.append(message.as_ref(), false);
+    }
+
+    pub fn lifecycle(&self, message: impl AsRef<str>) -> Result<()> {
+        self.append(message.as_ref(), true)
+    }
+
+    fn append(&self, message: &str, durable: bool) -> Result<()> {
+        let _guard = self
+            .0
+            .lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        append_log(&self.0.path, message, durable, true)
+            .with_context(|| format!("write diagnostic log {}", self.0.path.display()))
+    }
+
+    pub fn install_panic_hook(&self) {
+        let log = self.clone();
+        let previous_hook = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |panic| {
+            log.record_panic(panic);
+            previous_hook(panic);
+        }));
+    }
+
+    fn record_panic(&self, panic: &PanicHookInfo<'_>) {
+        let thread = std::thread::current();
+        let location = panic
+            .location()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        let message = format!(
+            "PANIC thread={:?} at {location}: {}",
+            thread.name().unwrap_or("unnamed"),
+            panic.payload_as_str().unwrap_or("non-string payload")
+        );
+        // The panic can originate on a thread that already holds the log lock.
+        let guard = self.0.lock.try_lock();
+        let rotate = !matches!(guard, Err(std::sync::TryLockError::WouldBlock));
+        let _ = append_log(&self.0.path, &message, true, rotate);
+        drop(guard);
+        let trace = std::backtrace::Backtrace::force_capture();
+        let _guard = self.0.lock.try_lock();
+        let _ = append_log(
+            &self.0.path,
+            &format!("PANIC backtrace: {trace}"),
+            false,
+            false,
+        );
     }
 }
 
-fn append_log(path: &Path, message: &str) -> Result<()> {
-    if path.metadata().is_ok_and(|entry| entry.len() >= LOG_LIMIT) {
-        fs::rename(path, path.with_extension("log.1"))?;
-    }
+fn timestamp() -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default();
+    format!("{}.{:03}", now.as_secs(), now.subsec_millis())
+}
+
+fn append_log(path: &Path, message: &str, durable: bool, rotate: bool) -> Result<()> {
+    if rotate && path.metadata().is_ok_and(|entry| entry.len() >= LOG_LIMIT) {
+        fs::rename(path, path.with_extension("log.1"))?;
+    }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
     let safe: String = message
         .chars()
         .map(|ch| if ch.is_control() { ' ' } else { ch })
         .collect();
-    writeln!(
-        file,
-        "{}.{:03} pid={} {safe}",
-        now.as_secs(),
-        now.subsec_millis(),
-        process::id()
-    )?;
+    let line = format!("{} pid={} {safe}\n", timestamp(), process::id());
+    file.write_all(line.as_bytes())?;
+    if durable {
+        file.sync_all()?;
+    }
     Ok(())
 }
 
@@ -96,7 +161,9 @@ impl Default for Config {
 pub struct State {
     pub root: PathBuf,
     pub log: Log,
+    pub trace: Trace,
     marker: PathBuf,
+    run_id: Uuid,
     _lock: File,
 }
 
@@ -118,59 +185,91 @@ impl State {
             .share_mode(0)
             .open(root.join("instance.lock"))
             .context("open app instance lock (another copy may be running)")?;
-        let log_path = root.join("diagnostics.log");
-        append_log(
-            &log_path,
-            &format!("START {} mode={mode}", env!("CARGO_PKG_VERSION")),
-        )
-        .context("open persistent diagnostic log")?;
-        let log = Log(Arc::new(Mutex::new(log_path)));
+        let log = Log::new(root.join("diagnostics.log"));
         let marker = root.join("running.txt");
-        if let Ok(previous) = fs::read_to_string(&marker) {
-            log.write(format!(
-                "previous run has no clean exit record: {}",
-                previous.chars().take(256).collect::<String>()
-            ));
+        let mut previous_unclean = false;
+        match fs::read_to_string(&marker) {
+            Ok(previous) => {
+                previous_unclean = true;
+                log.lifecycle(format!(
+                    "previous run left a running marker; cleanup unconfirmed: {}",
+                    previous.chars().take(256).collect::<String>()
+                ))?;
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => (),
+            Err(error) => {
+                log.lifecycle(format!("could not read previous running marker: {error}"))?
+            }
         }
-        atomic_write(
-            &marker,
-            format!(
-                "pid={} mode={mode} version={}",
-                process::id(),
-                env!("CARGO_PKG_VERSION")
-            )
-            .as_bytes(),
-        )?;
-        let panic_log = log.clone();
-        let old_hook = std::panic::take_hook();
-        std::panic::set_hook(Box::new(move |panic| {
-            let location = panic
-                .location()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            panic_log.write(format!(
-                "PANIC at {location}; {}",
-                std::backtrace::Backtrace::force_capture()
-            ));
-            old_hook(panic);
-        }));
+        let run_id = Uuid::new_v4();
+        let started = timestamp();
+        let mut in_job = 0;
+        let job = if unsafe { IsProcessInJob(GetCurrentProcess(), null_mut(), &mut in_job) } == 0 {
+            format!("unknown ({})", std::io::Error::last_os_error())
+        } else if in_job != 0 {
+            "yes".into()
+        } else {
+            "no".into()
+        };
+        let version = env!("CARGO_PKG_VERSION");
+        let marker_contents = format!(
+            "pid={} mode={mode} version={version} run_id={run_id} started={started} windows_job={job}\n",
+            process::id()
+        );
+        atomic_write(&marker, marker_contents.as_bytes()).context("write running marker")?;
+        log.lifecycle(format!(
+            "START {version} mode={mode} run_id={run_id} started={started} windows_job={job}"
+        ))?;
+        let trace = Trace::start(root.clone(), run_id).unwrap_or_else(|error| {
+            log.write(format!("dropout diagnostics unavailable: {error:#}"));
+            Trace::default()
+        });
+        trace.event(
+            if previous_unclean {
+                Phase::StartedAfterUncleanExit
+            } else {
+                Phase::Started
+            },
+            None,
+        );
         Ok(Self {
             root,
             log,
+            trace,
             marker,
+            run_id,
             _lock: lock,
         })
     }
 
-    pub fn finish(&self, result: &Result<()>) {
-        match result {
-            Ok(()) => self.log.write("EXIT clean"),
-            Err(error) => self.log.write(format!("EXIT error: {error:#}")),
+    pub fn finish(&self, result: &Result<()>) -> Result<()> {
+        self.trace.event(
+            if result.is_ok() {
+                Phase::CleanExit
+            } else {
+                Phase::ErrorExit
+            },
+            None,
+        );
+        self.trace.flush();
+        let outcome = match result {
+            Ok(()) => format!("EXIT clean run_id={}", self.run_id),
+            Err(error) => format!("EXIT error run_id={}: {error:#}", self.run_id),
+        };
+        self.log.lifecycle(outcome)?;
+        let cleanup = fs::remove_file(&self.marker).context("remove running marker");
+        match &cleanup {
+            Ok(()) => self.log.write(format!(
+                "CLEANUP running marker removed run_id={}",
+                self.run_id
+            )),
+            Err(error) => {
+                let _ = self
+                    .log
+                    .lifecycle(format!("CLEANUP failed run_id={}: {error:#}", self.run_id));
+            }
         }
-        if let Err(error) = fs::remove_file(&self.marker) {
-            self.log
-                .write(format!("could not remove exit marker: {error}"));
-        }
+        cleanup
     }
 
     pub fn load_config(&self) -> Result<Config> {
@@ -300,6 +399,41 @@ mod tests {
         let encrypted = dpapi(data, true)?;
         assert_ne!(encrypted.as_slice(), data);
         assert_eq!(dpapi(&encrypted, false)?.as_slice(), data);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "installs a process-wide panic hook; run this test in isolation"]
+    fn panic_diagnostic_records_context_even_with_log_locked() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("homepod-panic-{}", Uuid::new_v4()));
+        let state = State::start(root.clone(), "panic-test")?;
+        state.log.install_panic_hook();
+        let log = state.log.clone();
+        let result = std::thread::Builder::new()
+            .name("isolated-panic".into())
+            .spawn(move || {
+                let _guard = log.0.lock.lock().unwrap();
+                panic!("intentional diagnostic test");
+            })?
+            .join();
+        let _ = std::panic::take_hook();
+        ensure!(result.is_err(), "expected a worker panic");
+        let outcome = Err(anyhow::anyhow!("isolated worker failed"));
+        state.finish(&outcome)?;
+        drop(state);
+        let log = fs::read_to_string(root.join("diagnostics.log"))?;
+        for message in [
+            "PANIC thread=\"isolated-panic\" at ",
+            "intentional diagnostic test",
+            "PANIC backtrace:",
+            "EXIT error run_id=",
+            "isolated worker failed",
+            "CLEANUP running marker removed",
+        ] {
+            ensure!(log.contains(message), "missing panic test log: {message}");
+        }
+        println!("{log}");
+        fs::remove_dir_all(root)?;
         Ok(())
     }
 }

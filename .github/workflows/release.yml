@@ -1,0 +1,95 @@
+name: Publish SoundBridge Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing protected version tag on the selected default-branch commit
+        required: true
+        type: string
+
+permissions: {}
+
+concurrency:
+  group: soundbridge-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref_type == 'branch' && github.ref_name == github.event.repository.default_branch
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.1-x86_64-pc-windows-msvc'
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate version tag and source commit
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:RELEASE_TAG
+          if ($tag -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Expected a vMAJOR.MINOR.PATCH tag.' }
+          $tagCommit = git rev-parse --verify "refs/tags/${tag}^{commit}"
+          if ($LASTEXITCODE -ne 0 -or $tagCommit -cne $env:GITHUB_SHA) { throw 'The tag must identify this default-branch commit.' }
+      - name: Install locked Rust toolchain
+        shell: pwsh
+        run: rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal --component rustfmt --component clippy
+      - name: Verify version and build release package
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = cargo metadata --locked --format-version 1 --no-deps | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0 -or "v$($manifest.packages[0].version)" -cne $env:RELEASE_TAG) {
+            throw 'The tag must match Cargo.toml.'
+          }
+          ./build-release.ps1 -Verify -Headless
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: soundbridge-release-package
+          path: |
+            target/soundbridge-dist/SoundBridge-windows-x64.zip
+            target/soundbridge-dist/SoundBridge-windows-x64.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: vars.SOUNDBRIDGE_RELEASE_ENABLED == 'true'
+    environment: soundbridge-release
+    runs-on: windows-2025
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: soundbridge-release-package
+          path: release-package
+      - name: Verify assets and publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag.' }
+          $zip = 'release-package/SoundBridge-windows-x64.zip'
+          $checksum = "$zip.sha256"
+          $name = Split-Path -Leaf $zip
+          $expected = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ((Get-Content -LiteralPath $checksum -Raw) -cne "$expected  $name`n") {
+            throw 'The release ZIP checksum differs from the release manifest.'
+          }
+          $resolved = gh api "repos/$env:GITHUB_REPOSITORY/commits/$env:RELEASE_TAG" --jq .sha
+          if ($LASTEXITCODE -ne 0 -or $resolved -cne $env:GITHUB_SHA) { throw 'The release tag moved or is unavailable.' }
+          gh release create $env:RELEASE_TAG $zip $checksum --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub Release creation failed.' }

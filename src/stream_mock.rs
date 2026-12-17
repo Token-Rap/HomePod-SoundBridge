@@ -150,17 +150,14 @@ fn authenticate(listener: &TcpListener, volume: Option<f64>) -> Result<Channel> 
 
 struct MockSession {
     channel: Channel,
-    _events: TcpStream,
+    events: TcpStream,
     audio: UdpSocket,
     control: UdpSocket,
     sender_control: u16,
     cipher: ChaCha20Poly1305,
 }
 
-fn setup_mock(
-    listener: TcpListener,
-    event_handle: Option<mpsc::Sender<TcpStream>>,
-) -> Result<MockSession> {
+fn setup_mock(listener: TcpListener) -> Result<MockSession> {
     let mut channel = authenticate(&listener, None)?;
     let message = channel.mock_request("SETUP", None)?;
     let body = request_body(&message)?;
@@ -177,10 +174,7 @@ fn setup_mock(
             u64::from(events.local_addr()?.port()).into(),
         )]))?,
     )?;
-    let _events = accept(&events)?;
-    if let Some(sender) = event_handle {
-        sender.send(_events.try_clone()?)?;
-    }
+    let events = accept(&events)?;
     let message = channel.mock_request("SETUP", None)?;
     let body = request_body(&message)?;
     let stream = body
@@ -249,7 +243,7 @@ fn setup_mock(
     assert_eq!((reply[1], reply[8]), (0xd3, 43));
     Ok(MockSession {
         channel,
-        _events,
+        events,
         audio,
         control,
         sender_control,
@@ -275,12 +269,12 @@ fn await_teardown(channel: &mut Channel) -> Result<Instant> {
 fn receiver(listener: TcpListener) -> Result<(Playback, Instant)> {
     let MockSession {
         mut channel,
-        _events,
+        events: _events,
         audio,
         control,
         sender_control,
         cipher,
-    } = setup_mock(listener, None)?;
+    } = setup_mock(listener)?;
     let stop = AtomicBool::new(false);
     thread::scope(|scope| -> Result<_> {
         let capture = scope.spawn(|| observe_audio(audio, control, sender_control, cipher, &stop));
@@ -306,9 +300,289 @@ pub(crate) fn mock_device(listener: &TcpListener) -> Result<Device> {
     })
 }
 
-pub(crate) fn serve_cast(listener: TcpListener, events: mpsc::Sender<TcpStream>) -> Result<()> {
-    let mut session = setup_mock(listener, Some(events))?;
+pub(crate) fn serve_cast(
+    listener: TcpListener,
+    sockets: mpsc::Sender<(TcpStream, UdpSocket)>,
+) -> Result<()> {
+    let mut session = setup_mock(listener)?;
+    sockets.send((session.events.try_clone()?, session.audio.try_clone()?))?;
     await_teardown(&mut session.channel).map(|_| ())
+}
+
+#[test]
+fn dropout_metrics_separate_capture_schedule_resends_and_disconnect() -> Result<()> {
+    use crate::diagnostics::{Detail, Selection, read_records, summarize, utc_ms};
+
+    let root =
+        std::env::temp_dir().join(format!("homepod-dropout-loopback-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root)?;
+    let trace = Trace::start(root.clone(), uuid::Uuid::new_v4())?;
+    let session_trace = trace.attempt(Mode::Manual);
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let device = mock_device(&listener)?;
+    let server = thread::spawn(move || -> Result<()> {
+        let mut session = setup_mock(listener)?;
+        session
+            .audio
+            .set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut packet = [0; PACKET_BYTES];
+        session.audio.recv(&mut packet)?;
+        let sequence = u16::from_be_bytes([packet[2], packet[3]]);
+        for request in [sequence, sequence.wrapping_sub(2_000)] {
+            let [high, low] = request.to_be_bytes();
+            session.control.send_to(
+                &[0x80, 0xd5, 0, 1, high, low, 0, 1],
+                (Ipv4Addr::LOCALHOST, session.sender_control),
+            )?;
+        }
+        session
+            .control
+            .set_read_timeout(Some(Duration::from_secs(3)))?;
+        let mut reply = [0; PACKET_BYTES + 4];
+        loop {
+            let size = session.control.recv(&mut reply)?;
+            if size == PACKET_BYTES + 4 {
+                assert_eq!(&reply[..4], &[0x80, 0xd6, packet[2], packet[3]]);
+                break;
+            }
+        }
+        let events = session.events.try_clone()?;
+        thread::scope(|scope| -> Result<()> {
+            scope.spawn(move || {
+                thread::sleep(Duration::from_secs(6));
+                events.shutdown(std::net::Shutdown::Both)
+            });
+            await_teardown(&mut session.channel)?;
+            Ok(())
+        })
+    });
+
+    let log = Log::for_path(root.join("transport.log"));
+    let config = Config {
+        buffer_mode: BufferMode::Manual,
+        ..Config::default()
+    };
+    let stop = AtomicBool::new(false);
+    let (capture, feed) = Capture::synthetic_silence();
+    let (ready, started) = mpsc::sync_channel(1);
+    let (outcome, marked_at) = thread::scope(|scope| -> Result<_> {
+        let (watch_stop, watch_trace) = (&stop, &trace);
+        let worker = scope.spawn(move || -> Result<u64> {
+            started.recv_timeout(Duration::from_secs(5))?;
+            let start = Instant::now();
+            let mut last_frames = 0;
+            let mut marked_at = None;
+            while !watch_stop.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(12) {
+                let elapsed = start.elapsed();
+                let frames = (elapsed.as_micros() * u128::from(RATE) / 1_000_000) as usize;
+                if elapsed < Duration::from_millis(4_900) || elapsed >= Duration::from_secs(6) {
+                    feed(frames - last_frames);
+                }
+                last_frames = frames;
+                if elapsed >= Duration::from_millis(5_500) && marked_at.is_none() {
+                    let time = utc_ms();
+                    watch_trace
+                        .mark(time)?
+                        .recv_timeout(Duration::from_secs(2))??;
+                    marked_at = Some(time);
+                }
+                thread::sleep(Duration::from_millis(4));
+            }
+            watch_stop.store(true, Ordering::Relaxed);
+            marked_at.context("test mark was not recorded")
+        });
+        let outcome = run_session(
+            &device,
+            &config,
+            None,
+            Source::Loopback,
+            Runtime {
+                stop: &stop,
+                log: &log,
+                trace: &session_trace,
+            },
+            Some(&capture),
+            |event| {
+                if matches!(event, StreamEvent::Ready(_)) {
+                    ready.send(()).unwrap();
+                    // The manual sender skips unserviceable deadlines after a long local stall.
+                    thread::sleep(Duration::from_millis(640));
+                }
+            },
+        );
+        stop.store(true, Ordering::Relaxed);
+        Ok((outcome, worker.join().unwrap()?))
+    })?;
+    assert!(outcome.is_err());
+    server.join().unwrap()?;
+    trace.flush();
+    let (records, malformed) = read_records(&root)?;
+    assert_eq!(malformed, 0);
+    assert!(records.iter().any(|record| matches!(
+        record.detail,
+        Detail::Event {
+            phase: Phase::TransportDisconnected,
+            ..
+        }
+    )));
+    assert!(
+        records
+            .iter()
+            .any(|record| matches!(record.detail, Detail::Mark) && record.at_ms == marked_at)
+    );
+    let windows: Vec<_> = records
+        .iter()
+        .filter_map(|record| match &record.detail {
+            Detail::Window { window } => Some(window),
+            _ => None,
+        })
+        .collect();
+    let scheduler = windows
+        .iter()
+        .find(|window| window.skipped_packets != 0)
+        .context("scheduler stall missing")?;
+    assert!(scheduler.schedule_max_us > 100_000);
+    assert!(scheduler.silent_capture_packets > 50);
+    assert_eq!(scheduler.resend_requested_packets, 2);
+    assert_eq!(scheduler.resend_sent, 1);
+    assert_eq!(scheduler.resend_unavailable, 1);
+    assert!(scheduler.rtt_min_us.is_none());
+    let capture_gap = windows
+        .iter()
+        .find(|window| window.padding_packets > 30)
+        .context("capture gap missing")?;
+    assert_eq!(capture_gap.skipped_packets, 0);
+    assert!(
+        capture_gap
+            .first_padding_ms
+            .is_some_and(|at| at.abs_diff(marked_at) < 1_200)
+    );
+    assert_eq!(capture_gap.resend_requested_packets, 0);
+    let report = summarize(&root, Selection::LatestMark)?;
+    assert!(report.contains("传输中断") && report.contains(&format!("Unix {marked_at} ms")));
+    println!(
+        "schedule_max_us={}, skipped={}, silent={}, resend_requests={}, resend_sent={}, resend_unavailable={}, capture_gap_padding={}, missing_RTT={}, artifacts={}",
+        scheduler.schedule_max_us,
+        scheduler.skipped_packets,
+        scheduler.silent_capture_packets,
+        scheduler.resend_requested_packets,
+        scheduler.resend_sent,
+        scheduler.resend_unavailable,
+        capture_gap.padding_packets,
+        scheduler.rtt_min_us.is_none(),
+        root.display()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "measures two 65-second isolated Windows loopback runs"]
+fn dropout_diagnostics_continuous_overhead() -> Result<()> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+
+    fn cpu_time() -> Result<Duration> {
+        let mut create = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        ensure!(
+            unsafe {
+                GetProcessTimes(
+                    GetCurrentProcess(),
+                    &mut create,
+                    &mut exit,
+                    &mut kernel,
+                    &mut user,
+                )
+            } != 0,
+            "read process CPU time"
+        );
+        let ticks =
+            |time: FILETIME| (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        Ok(Duration::from_nanos((ticks(kernel) + ticks(user)) * 100))
+    }
+
+    for enabled in [false, true] {
+        let root =
+            std::env::temp_dir().join(format!("homepod-dropout-overhead-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root)?;
+        let trace = if enabled {
+            Trace::start(root.clone(), uuid::Uuid::new_v4())?
+        } else {
+            Trace::default()
+        };
+        let trace = trace.attempt(Mode::Manual);
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let device = mock_device(&listener)?;
+        let receiver = thread::spawn(move || receiver(listener));
+        let config = Config {
+            buffer_mode: BufferMode::Manual,
+            ..Config::default()
+        };
+        let (capture, feed) = Capture::synthetic_silence();
+        let stop = AtomicBool::new(false);
+        let log = Log::for_path(root.join("transport.log"));
+        let wall = Instant::now();
+        let cpu = cpu_time()?;
+        let outcome = thread::scope(|scope| -> Result<_> {
+            let stopped = &stop;
+            let (ready, started) = mpsc::sync_channel(1);
+            scope.spawn(move || {
+                if started.recv_timeout(Duration::from_secs(10)).is_ok() {
+                    let start = Instant::now();
+                    let mut previous = 0;
+                    while start.elapsed() < Duration::from_secs(65)
+                        && !stopped.load(Ordering::Relaxed)
+                    {
+                        let frames =
+                            (start.elapsed().as_micros() * u128::from(RATE) / 1_000_000) as usize;
+                        feed(frames - previous);
+                        previous = frames;
+                        thread::sleep(Duration::from_millis(8));
+                    }
+                }
+                stopped.store(true, Ordering::Relaxed);
+            });
+            let result = run_session(
+                &device,
+                &config,
+                None,
+                Source::Loopback,
+                Runtime {
+                    stop: &stop,
+                    log: &log,
+                    trace: &trace,
+                },
+                Some(&capture),
+                |event| {
+                    if matches!(event, StreamEvent::Ready(_)) {
+                        ready.send(()).unwrap();
+                    }
+                },
+            );
+            stop.store(true, Ordering::Relaxed);
+            result
+        });
+        trace.flush();
+        receiver.join().unwrap()?;
+        let outcome = outcome?;
+        let cpu = cpu_time()? - cpu;
+        let wall = wall.elapsed();
+        let bytes =
+            std::fs::metadata(root.join(diagnostics::DATA_FILE)).map_or(0, |file| file.len());
+        assert!(outcome.sent > 7_900 && outcome.missed == 0);
+        println!(
+            "diagnostics={enabled} wall_s={:.3} process_cpu_s={:.3} one_core_percent={:.3} sent={} missed={} fragment_bytes={bytes} artifacts={}",
+            wall.as_secs_f64(),
+            cpu.as_secs_f64(),
+            cpu.as_secs_f64() / wall.as_secs_f64() * 100.0,
+            outcome.sent,
+            outcome.missed,
+            root.display()
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -334,8 +608,11 @@ fn automatic_buffer_grows_on_stall_and_recovers_in_live_session() -> Result<()> 
             &Config::default(),
             None,
             Source::Loopback,
-            &stop,
-            &log,
+            Runtime {
+                stop: &stop,
+                log: &log,
+                trace: &Trace::default(),
+            },
             |event| {
                 match event {
                     StreamEvent::Ready(_) => (),
@@ -391,8 +668,11 @@ fn encrypted_single_receiver_session_streams_and_tears_down() -> Result<()> {
         &Config::default(),
         None,
         Source::QuietTone,
-        &AtomicBool::new(false),
-        &log,
+        Runtime {
+            stop: &AtomicBool::new(false),
+            log: &log,
+            trace: &Trace::default(),
+        },
         |_| {},
     );
     let received = server
@@ -459,8 +739,11 @@ fn muted_receiver_closes_before_setup() -> Result<()> {
         &Config::default(),
         None,
         Source::QuietTone,
-        &AtomicBool::new(false),
-        &Log::for_path(log_path.clone()),
+        Runtime {
+            stop: &AtomicBool::new(false),
+            log: &Log::for_path(log_path.clone()),
+            trace: &Trace::default(),
+        },
         |_| panic!("muted receiver should not accept a stream"),
     );
     server

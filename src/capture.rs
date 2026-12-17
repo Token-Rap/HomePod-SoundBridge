@@ -37,7 +37,12 @@ pub struct Framer {
 }
 
 impl Framer {
-    fn read(&mut self, buffer: &mut Buffer, output: &mut [u8; PCM_BYTES], shrink: bool) {
+    fn read(
+        &mut self,
+        buffer: &mut Buffer,
+        output: &mut [u8; PCM_BYTES],
+        shrink: bool,
+    ) -> FrameRead {
         output.fill(0);
         let available = buffer.samples.len();
         if available < FRAMES + 1 + usize::from(shrink) {
@@ -45,7 +50,10 @@ impl Framer {
         }
         if !self.primed || available > TARGET * 2 {
             if available < TARGET {
-                return;
+                return FrameRead {
+                    available,
+                    padded: true,
+                };
             }
             buffer.samples.drain(..available - TARGET);
             buffer.dropped += (available - TARGET) as u64;
@@ -74,6 +82,10 @@ impl Framer {
             }
         }
         buffer.samples.drain(..take);
+        FrameRead {
+            available,
+            padded: false,
+        }
     }
 }
 
@@ -88,7 +100,39 @@ pub struct Capture {
     handle: Option<JoinHandle<()>>,
 }
 
+pub struct FrameRead {
+    pub available: usize,
+    pub padded: bool,
+}
+
 impl Capture {
+    #[cfg(test)]
+    pub fn synthetic_silence() -> (Self, impl Fn(usize) + Send) {
+        let buffer = Arc::new(Mutex::new(Buffer::default()));
+        let (alive, errors) = mpsc::channel();
+        let input = buffer.clone();
+        let feed = move |frames: usize| {
+            let _ = &alive;
+            let mut input = input.lock().unwrap();
+            input.captured += frames as u64;
+            let combined = input.samples.len() + frames;
+            let discarded = combined.saturating_sub(MAX);
+            let available = input.samples.len();
+            input.samples.drain(..discarded.min(available));
+            input.samples.resize(combined.min(MAX), [0.0; 2]);
+            input.dropped += discarded as u64;
+        };
+        (
+            Self {
+                buffer,
+                stop: Arc::new(AtomicBool::new(false)),
+                errors,
+                handle: None,
+            },
+            feed,
+        )
+    }
+
     pub fn start(log: &Log) -> Result<Self> {
         let buffer = Arc::new(Mutex::new(Buffer {
             samples: VecDeque::with_capacity(MAX),
@@ -135,14 +179,13 @@ impl Capture {
         framer: &mut Framer,
         output: &mut [u8; PCM_BYTES],
         shrink: bool,
-    ) -> Result<()> {
+    ) -> Result<FrameRead> {
         self.check()?;
         let mut buffer = self
             .buffer
             .lock()
             .map_err(|_| anyhow::anyhow!("WASAPI queue failed"))?;
-        framer.read(&mut buffer, output, shrink);
-        Ok(())
+        Ok(framer.read(&mut buffer, output, shrink))
     }
 
     pub fn counters(&self) -> (u64, u64, u64, u64) {
@@ -267,10 +310,14 @@ mod tests {
         let mut buffer = Buffer::default();
         let mut framer = Framer::default();
         let mut output = [1; PCM_BYTES];
-        framer.read(&mut buffer, &mut output, false);
+        let read = framer.read(&mut buffer, &mut output, false);
+        assert!(read.padded);
+        assert_eq!(read.available, 0);
         assert_eq!(output, [0; PCM_BYTES]);
         buffer.samples.resize(TARGET, [1., -1.]);
-        framer.read(&mut buffer, &mut output, false);
+        let read = framer.read(&mut buffer, &mut output, false);
+        assert!(!read.padded);
+        assert_eq!(read.available, TARGET);
         assert_eq!(&output[..4], &[0x7f, 0xff, 0x80, 0x01]);
         assert_eq!(buffer.samples.len(), TARGET - FRAMES);
     }

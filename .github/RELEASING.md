@@ -1,0 +1,13 @@
+# SoundBridge release administration
+
+The Windows CI workflow runs on branch pushes and pull requests. It builds with the locked Cargo dependencies and pinned Rust and action versions, runs formatting, Clippy and tests, and uploads the Windows x64 ZIP and SHA-256 as an Actions artifact. The hosted runner skips the two tests that require a native desktop/audio endpoint. Run the full wrapper from a logged-in Windows machine before releasing a tray or audio change.
+
+Set up the repository once:
+
+1. Enable Actions and apply branch protection to the default branch. Require the Windows x64 CI check and review changes to the release workflow.
+2. Protect version tags matching `v*` against movement and deletion. Restrict their creation to authorized maintainers.
+3. Create the `soundbridge-release` environment. Restrict deployments to the default branch and require an authorized reviewer. Set the repository Actions variable `SOUNDBRIDGE_RELEASE_ENABLED` to `true` once the protection is in place.
+
+For a release, put the matching version in the Cargo manifest and lockfile. After CI passes on the intended default-branch head, create the matching remote `vMAJOR.MINOR.PATCH` tag at that commit. Dispatch **Publish SoundBridge Release** on the default branch with that tag. The build job verifies that it resolves to the dispatched commit and matches the Cargo version. Review and approve the publishing job through the release environment. It checks the tag and checksum again and publishes the ZIP and checksum to GitHub Releases. GitHub hosts the source history and generates the usual source download links.
+
+The ZIP contains exactly the executable, product README, project license, upstream notices and generated Cargo dependency notices. The publisher attaches only the ZIP and SHA-256. Keep local agent skills, diagnostic evidence, credentials and verification notes outside source and release artifacts. Signing and hosted workflow verification are separate from local packaging.

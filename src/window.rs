@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
@@ -17,7 +18,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
-use crate::state::{BUFFER_MS, BufferMode, Config};
+use crate::state::{BUFFER_MS, BufferMode, Config, Log};
 
 const CLASS: windows_sys::core::PCWSTR = w!("HomePodCastRust.MainWindow");
 const STYLE: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
@@ -82,6 +83,7 @@ fn activation_message(root: &Path) -> Result<u32> {
 
 pub struct MainWindow {
     hwnd: HWND,
+    context: Box<WindowContext>,
     font: HFONT,
     target: HWND,
     status: HWND,
@@ -93,8 +95,14 @@ pub struct MainWindow {
     disconnect: HWND,
 }
 
+struct WindowContext {
+    activation: u32,
+    log: Log,
+    session_ending: Cell<bool>,
+}
+
 impl MainWindow {
-    pub fn new(root: &Path, config: &Config) -> Result<Self> {
+    pub fn new(root: &Path, config: &Config, log: Log) -> Result<Self> {
         let activation = activation_message(root)?;
         let dpi = unsafe { GetDpiForSystem() };
         let scale = |px: i32| px * dpi as i32 / 96;
@@ -122,7 +130,7 @@ impl MainWindow {
             CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 CLASS,
-                w!("HomePod Cast Rust"),
+                w!("SoundBridge"),
                 STYLE,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -139,6 +147,11 @@ impl MainWindow {
         }
         let mut window = Self {
             hwnd,
+            context: Box::new(WindowContext {
+                activation,
+                log,
+                session_ending: Cell::new(false),
+            }),
             font: null_mut(),
             target: null_mut(),
             status: null_mut(),
@@ -149,7 +162,8 @@ impl MainWindow {
             save_status: null_mut(),
             disconnect: null_mut(),
         };
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, activation as isize) };
+        // The HWND belongs to this thread. MainWindow keeps the context alive through DestroyWindow.
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *window.context) as isize) };
         let mut metrics = NONCLIENTMETRICSW {
             cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
             ..Default::default()
@@ -257,6 +271,30 @@ impl MainWindow {
         }
     }
 
+    pub fn hide(&self) {
+        unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+    }
+
+    pub fn visible(&self) -> bool {
+        unsafe { IsWindowVisible(self.hwnd) != 0 }
+    }
+
+    pub fn sync_buffer(&self, config: &Config) {
+        unsafe {
+            SendMessageW(
+                self.auto_buffer,
+                BM_SETCHECK,
+                usize::from(config.buffer_mode == BufferMode::Auto),
+                0,
+            );
+            EnableWindow(
+                self.buffer,
+                i32::from(config.buffer_mode == BufferMode::Manual),
+            );
+        }
+        self.restore_manual_value(config.buffer_ms);
+    }
+
     pub fn action(&self, message: &MSG) -> Option<Action> {
         if message.hwnd != self.hwnd || message.message != ACTION {
             return None;
@@ -315,6 +353,10 @@ impl MainWindow {
     pub fn save_feedback(&self, text: &str) {
         set_text(self.save_status, text);
     }
+
+    pub fn session_ending(&self) -> bool {
+        self.context.session_ending.get()
+    }
 }
 
 impl Drop for MainWindow {
@@ -341,6 +383,34 @@ unsafe extern "system" fn window_proc(
         },
         WM_CLOSE => {
             unsafe { ShowWindow(hwnd, SW_HIDE) };
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let _ = context.log.lifecycle("WINDOW hidden reason=WM_CLOSE");
+            }
+            0
+        }
+        WM_QUERYENDSESSION => {
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let _ = context.log.lifecycle(format!(
+                    "SESSION query reason=WM_QUERYENDSESSION flags=0x{:08x}",
+                    lparam as u32
+                ));
+            }
+            1
+        }
+        WM_ENDSESSION => {
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let ending = wparam != 0;
+                // Once this callback returns, Windows may end the session before cleanup runs.
+                let _ = context.log.lifecycle(format!(
+                    "SESSION {} reason=WM_ENDSESSION flags=0x{:08x}",
+                    if ending { "ending" } else { "cancelled" },
+                    lparam as u32
+                ));
+                if ending {
+                    context.session_ending.set(true);
+                    unsafe { PostQuitMessage(0) };
+                }
+            }
             0
         }
         WM_COMMAND
@@ -367,12 +437,18 @@ unsafe extern "system" fn window_proc(
             0
         }
         0xc000..=0xffff
-            if message as isize == unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } =>
+            if unsafe { window_context(hwnd) }
+                .is_some_and(|context| context.activation == message) =>
         {
             1
         }
         _ => unsafe { DefWindowProcW(hwnd, message, wparam, lparam) },
     }
+}
+
+// Only call on the window's owning thread while handling a message for this HWND.
+unsafe fn window_context<'a>(hwnd: HWND) -> Option<&'a WindowContext> {
+    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowContext).as_ref() }
 }
 
 fn wide(text: &str) -> Vec<u16> {

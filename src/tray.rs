@@ -1,3 +1,5 @@
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -11,16 +13,20 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
+use serde_json::{Value, json};
 use tray_icon::{
     Icon, TrayIconBuilder,
     menu::{CheckMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu},
 };
+use windows_sys::Win32::System::SystemInformation::{GetSystemDirectoryW, GetWindowsDirectoryW};
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PM_REMOVE, PeekMessageW,
     SetProcessDPIAware, TranslateMessage, WM_QUIT,
 };
 
+use crate::control::{Request, Server};
+use crate::diagnostics::{self, Phase, Trace};
 use crate::discovery::{self, Device};
 use crate::state::{self, BufferMode, Config, Log, State};
 use crate::stream::{self, Authorization, Busy, Source, StreamEvent};
@@ -55,6 +61,20 @@ impl Connection {
             Self::Disconnecting => "正在断开…",
             Self::Failed(_) => "连接失败",
         }
+    }
+
+    fn snapshot(&self) -> Value {
+        let (phase, mode, effective_ms) = match self {
+            Self::Disconnected => ("disconnected", None, None),
+            Self::Connecting(mode, _) => ("connecting", Some(*mode), None),
+            Self::Connected {
+                mode, buffer_ms, ..
+            } => ("streaming", Some(*mode), Some(*buffer_ms)),
+            Self::Retry(_) => ("retry_wait", None, None),
+            Self::Disconnecting => ("disconnecting", None, None),
+            Self::Failed(_) => ("failed", None, None),
+        };
+        json!({ "phase": phase, "buffer_mode": mode, "effective_buffer_ms": effective_ms })
     }
 
     fn detail(&self) -> &str {
@@ -108,14 +128,17 @@ impl Job {
         self.worker.thread().unpark();
     }
 
-    fn stop(self) {
+    fn stop(self) -> Result<()> {
         self.request_stop();
-        let _ = self.worker.join();
+        self.worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("stream worker panicked during tray cleanup"))
     }
 
     fn start(
         root: PathBuf,
         log: Log,
+        trace: Trace,
         config: Config,
         first_device: Option<Device>,
         next_buffer: Arc<Mutex<(BufferMode, u32)>>,
@@ -153,6 +176,8 @@ impl Job {
                     (config.buffer_mode, config.buffer_ms) = *next_buffer
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
+                    let trace = trace.attempt(Source::Loopback.diagnostic_mode(&config));
+                    trace.event(Phase::Connecting, None);
                     status(Connection::Connecting(config.buffer_mode, config.buffer_ms));
                     let candidate = match receiver.take() {
                         Some(receiver) => Ok(receiver),
@@ -170,32 +195,40 @@ impl Job {
                         break;
                     }
                     let connected_at = std::cell::Cell::new(None);
-                    let attempt = candidate.and_then(|candidate| {
-                        stream::run(
-                            &candidate,
-                            &config,
-                            credentials.as_ref(),
-                            Source::Loopback,
-                            &stop_signal,
-                            &log,
-                            |event| {
-                                let buffer_ms = match event {
-                                    StreamEvent::Ready(ms) => {
-                                        connected_at.set(Some(Instant::now()));
-                                        log.write(format!("已连接 · 正在发送音频 · {target}"));
-                                        ms
-                                    }
-                                    StreamEvent::Buffer(ms) => ms,
-                                };
-                                let _ = send.send(Connection::Connected {
-                                    mode: config.buffer_mode,
-                                    buffer_ms,
-                                    name: candidate.name.clone(),
-                                });
-                            },
-                        )
-                    });
+                    let attempt = candidate
+                        .inspect_err(|_| trace.event(Phase::DiscoveryFailed, None))
+                        .and_then(|candidate| {
+                            stream::run(
+                                &candidate,
+                                &config,
+                                credentials.as_ref(),
+                                Source::Loopback,
+                                stream::Runtime {
+                                    stop: &stop_signal,
+                                    log: &log,
+                                    trace: &trace,
+                                },
+                                |event| {
+                                    let buffer_ms = match event {
+                                        StreamEvent::Ready(ms) => {
+                                            connected_at.set(Some(Instant::now()));
+                                            log.write(format!("已连接 · 正在发送音频 · {target}"));
+                                            ms
+                                        }
+                                        StreamEvent::Buffer(ms) => ms,
+                                    };
+                                    let _ = send.send(Connection::Connected {
+                                        mode: config.buffer_mode,
+                                        buffer_ms,
+                                        name: candidate.name.clone(),
+                                    });
+                                },
+                            )
+                        });
                     if stop_signal.load(Ordering::Relaxed) {
+                        if let Err(error) = attempt {
+                            log.write(format!("stream ended while stopping: {error:#}"));
+                        }
                         break;
                     }
                     let Err(error) = attempt else {
@@ -227,6 +260,7 @@ impl Job {
                         "{message}，{} 秒后重试",
                         retry.as_secs()
                     )));
+                    trace.event(Phase::RetryScheduled, Some(retry));
                     let until = Instant::now() + retry;
                     while Instant::now() < until
                         && !stop_signal.load(Ordering::Relaxed)
@@ -307,12 +341,20 @@ pub fn run(state: &State, config: Config, show_window: bool) -> Result<()> {
         config,
         show_window,
         Arc::new(|| discovery::scan(crate::SCAN_TIME)),
+        #[cfg(test)]
+        None,
     )
 }
 
-fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Scan) -> Result<()> {
+fn run_with_scan(
+    state: &State,
+    mut config: Config,
+    show_window: bool,
+    scan: Scan,
+    #[cfg(test)] menu_commands: Option<mpsc::Sender<tests::MenuCommands>>,
+) -> Result<()> {
     unsafe { SetProcessDPIAware() };
-    let window = MainWindow::new(&state.root, &config)?;
+    let window = MainWindow::new(&state.root, &config, state.log.clone())?;
     let menu = Menu::new();
     let status = MenuItem::new("已断开", false, None);
     let open = MenuItem::new("打开主窗口", true, None);
@@ -321,6 +363,8 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
     let auto = CheckMenuItem::new("启动此程序时自动连接", true, config.auto_connect, None);
     let retry = CheckMenuItem::new("断线重连", true, config.reconnect, None);
     let logs = MenuItem::new("打开日志目录", true, None);
+    let mark = MenuItem::new("标记刚才的断音", state.trace.enabled(), None);
+    let report = MenuItem::new("查看断音诊断摘要", true, None);
     let quit = MenuItem::new("退出", true, None);
     let mut rooms = RoomMenu {
         submenu: Submenu::new("连接到 HomePod", true),
@@ -338,15 +382,45 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
         &PredefinedMenuItem::separator(),
         &auto,
         &retry,
+        &PredefinedMenuItem::separator(),
+        &mark,
+        &report,
         &logs,
         &quit,
     ])?;
+    #[cfg(test)]
+    let menu_ids = {
+        use tray_icon::menu::ContextMenu;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
+
+        let popup = menu.hpopupmenu() as _;
+        // Mark, report, logs and quit are appended in that order.
+        let count = unsafe { GetMenuItemCount(popup) };
+        unsafe {
+            [
+                GetMenuItemID(popup, count - 4),
+                GetMenuItemID(popup, count - 3),
+                GetMenuItemID(popup, count - 1),
+            ]
+        }
+    };
     let tray = TrayIconBuilder::new()
         .with_menu(Box::new(menu))
         .with_icon(icon()?)
         .with_menu_on_left_click(true)
-        .with_tooltip("HomePod Cast Rust")
+        .with_tooltip("SoundBridge")
         .build()?;
+    #[cfg(test)]
+    if let Some(command) = menu_commands {
+        ensure!(!menu_ids.contains(&u32::MAX), "lookup test tray commands");
+        command.send(tests::MenuCommands {
+            tray: tray.window_handle() as usize,
+            mark: menu_ids[0],
+            report: menu_ids[1],
+            quit: menu_ids[2],
+        })?;
+    }
+    let control = Server::start(&state.root)?;
     let (updates, events) = mpsc::channel();
     let next_buffer = Arc::new(Mutex::new((config.buffer_mode, config.buffer_ms)));
     let mut auto_pending = config.auto_connect;
@@ -357,19 +431,33 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
     let mut target_name = None;
     let mut discovery_status = "正在搜索 HomePod…";
     let mut dirty = true;
+    let mut mark_result = None;
+    let mut report_result = None;
+    let mut control_mark: Option<(mpsc::Sender<Result<Value>>, u64)> = None;
+    let mut control_report: Option<mpsc::Sender<Result<Value>>> = None;
+    let mut discovery_result = "pending";
     refresh(scan.clone(), updates.clone())?;
     if show_window {
         window.show();
     }
 
-    let result = (|| -> Result<()> {
+    let result = (|| -> Result<&str> {
         'tray: loop {
             let mut disconnect_requested = false;
             let mut message = MSG::default();
             // Tray icons on Windows dispatch notifications on the thread that creates the icon.
             while unsafe { PeekMessageW(&mut message, null_mut(), 0, 0, PM_REMOVE) } != 0 {
                 if message.message == WM_QUIT {
-                    break 'tray;
+                    let reason = if window.session_ending() {
+                        "windows_session_end"
+                    } else {
+                        "WM_QUIT"
+                    };
+                    let _ = state.log.lifecycle(format!(
+                        "TRAY loop exit reason={reason} message=WM_QUIT code={}",
+                        message.wParam as i32
+                    ));
+                    break 'tray Ok(reason);
                 }
                 if let Some(action) = window.action(&message) {
                     match action {
@@ -415,6 +503,7 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
                 refresh_item.set_enabled(true);
                 let device = match result {
                     Ok(devices) => {
+                        discovery_result = "complete";
                         let devices: Vec<_> = devices
                             .into_iter()
                             .filter(|device| device.model.starts_with("AudioAccessory"))
@@ -440,6 +529,7 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
                         device
                     }
                     Err(error) => {
+                        discovery_result = "failed";
                         state.log.write(format!("mDNS discovery failed: {error:#}"));
                         discovery_status = "搜索失败 · 请查看日志。";
                         None
@@ -451,6 +541,7 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
                         job = Some(Job::start(
                             state.root.clone(),
                             state.log.clone(),
+                            state.trace.clone(),
                             config.clone(),
                             device,
                             next_buffer.clone(),
@@ -481,6 +572,7 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
                     let stopped = completed.stop.load(Ordering::Relaxed);
                     let joined = completed.worker.join();
                     if joined.is_err() {
+                        let _ = state.log.lifecycle("STREAM worker exit reason=panic");
                         connection = Connection::Failed("连接任务异常退出 · 请查看日志。".into());
                     } else if stopped {
                         connection = Connection::Disconnected;
@@ -491,7 +583,9 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
 
             while let Ok(event) = MenuEvent::receiver().try_recv() {
                 if event.id == *quit.id() {
-                    break 'tray;
+                    let _ = state.log.lifecycle("TRAY exit requested reason=tray_menu");
+                    let _ = state.log.lifecycle("TRAY loop exit reason=tray_menu");
+                    break 'tray Ok("tray_menu");
                 }
                 if event.id == *open.id() {
                     window.show();
@@ -513,12 +607,24 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
                         job.reconnect.store(config.reconnect, Ordering::Relaxed);
                         job.worker.thread().unpark();
                     }
+                } else if event.id == *mark.id() && mark_result.is_none() {
+                    match state.trace.mark(diagnostics::utc_ms()) {
+                        Ok(result) => {
+                            mark_result = Some(result);
+                            mark.set_text("正在保存断音标记…");
+                        }
+                        Err(error) => mark.set_text(format!("保存失败 · {error}")),
+                    }
+                } else if event.id == *report.id() && report_result.is_none() {
+                    match state.trace.report() {
+                        Ok(result) => {
+                            report_result = Some(result);
+                            report.set_text("正在生成断音诊断摘要…");
+                        }
+                        Err(error) => report.set_text(format!("生成失败 · {error}")),
+                    }
                 } else if event.id == *logs.id() {
-                    if let Err(error) = Command::new("explorer.exe")
-                        .arg(&state.root)
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn()
-                    {
+                    if let Err(error) = open_logs(state) {
                         state.log.write(format!("open diagnostic folder: {error}"));
                     }
                 } else if let Some((_, device)) =
@@ -538,6 +644,35 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
                     dirty = true;
                 }
             }
+            if let Some(result) = diagnostic_result(&mut mark_result) {
+                match &result {
+                    Ok(()) => mark.set_text("已保存 · 再次标记断音"),
+                    Err(error) => mark.set_text(format!("标记未确认 · {error}")),
+                }
+                if let Some((reply, marked_at_ms)) = control_mark.take() {
+                    let _ = reply.send(result.map(|()| json!({ "marked_at_ms": marked_at_ms })));
+                }
+            }
+            if let Some(result) = diagnostic_result(&mut report_result) {
+                report.set_text("查看断音诊断摘要");
+                let opened = result.and_then(|()| {
+                    if !cfg!(test) {
+                        Command::new(windows_program(GetSystemDirectoryW, "notepad.exe")?)
+                            .arg(std::path::absolute(
+                                state.root.join(diagnostics::REPORT_FILE),
+                            )?)
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .spawn()?;
+                    }
+                    Ok(())
+                });
+                if let Err(error) = &opened {
+                    report.set_text(format!("摘要未打开 · {error}"));
+                }
+                if let Some(reply) = control_report.take() {
+                    let _ = reply.send(opened.map(|()| json!({ "opened": true })));
+                }
+            }
             if disconnect_requested {
                 auto_pending = false;
                 pending = None;
@@ -555,6 +690,7 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
                 job = Some(Job::start(
                     state.root.clone(),
                     state.log.clone(),
+                    state.trace.clone(),
                     config.clone(),
                     Some(device),
                     next_buffer.clone(),
@@ -562,6 +698,200 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
                 )?);
                 connection = Connection::Connecting(config.buffer_mode, config.buffer_ms);
                 dirty = true;
+            }
+            if let Ok(call) = control.calls.try_recv()
+                && !call.expired()
+            {
+                let reply = call.reply;
+                let result = (|| -> Result<Option<Value>> {
+                    let response = match &call.request {
+                        Request::Status => json!({
+                            "product_version": env!("CARGO_PKG_VERSION"),
+                            "pid": std::process::id(),
+                            "target": { "id": config.target, "name": target_name },
+                            "connection": connection.snapshot(),
+                            "buffer": { "mode": config.buffer_mode, "manual_ms": config.buffer_ms },
+                            "auto_connect": config.auto_connect,
+                            "reconnect": config.reconnect,
+                            "window_visible": window.visible(),
+                            "discovery": { "scanning": scanning, "last_result": discovery_result },
+                            "diagnostics_enabled": state.trace.enabled(),
+                        }),
+                        Request::Devices => json!({
+                            "scanning": scanning,
+                            "last_result": discovery_result,
+                            "devices": rooms.items.iter().map(|(_, device)| json!({
+                                "id": device.id,
+                                "name": device.name,
+                                "model": device.model,
+                            })).collect::<Vec<_>>(),
+                        }),
+                        Request::Refresh => {
+                            if !scanning {
+                                refresh(scan.clone(), updates.clone())?;
+                                scanning = true;
+                                refresh_item.set_enabled(false);
+                                discovery_status = "正在搜索 HomePod…";
+                                dirty = true;
+                            }
+                            json!({ "scanning": scanning })
+                        }
+                        Request::Connect { .. } | Request::ReconnectNow => {
+                            let target = match &call.request {
+                                Request::Connect { target } => target,
+                                _ => config.target.as_ref().context("no saved receiver")?,
+                            };
+                            let device = crate::select_device(
+                                rooms.items.iter().map(|(_, device)| device.clone()),
+                                target,
+                            ).map_err(|_| anyhow::anyhow!("receiver is unavailable or ambiguous; use a discovered receiver ID"))?;
+                            let already_active = config.target.as_ref() == Some(&device.id)
+                                && (pending.is_some()
+                                    || job
+                                        .as_ref()
+                                        .is_some_and(|job| !job.stop.load(Ordering::Relaxed)));
+                            if matches!(call.request, Request::ReconnectNow) || !already_active {
+                                if config.target.as_ref() != Some(&device.id) {
+                                    let mut updated = config.clone();
+                                    updated.target = Some(device.id.clone());
+                                    state.save_config(&updated)?;
+                                    config = updated;
+                                }
+                                auto_pending = false;
+                                target_name = Some(device.name.clone());
+                                rooms.mark(&device.id);
+                                if let Some(active) = &job {
+                                    active.request_stop();
+                                    connection = Connection::Disconnecting;
+                                } else {
+                                    connection = Connection::Connecting(
+                                        config.buffer_mode,
+                                        config.buffer_ms,
+                                    );
+                                }
+                                pending = Some(device.clone());
+                                dirty = true;
+                            }
+                            json!({ "accepted": true, "target_id": device.id })
+                        }
+                        Request::Disconnect => {
+                            auto_pending = false;
+                            pending = None;
+                            if let Some(active) = &job {
+                                active.request_stop();
+                                connection = Connection::Disconnecting;
+                            } else {
+                                connection = Connection::Disconnected;
+                            }
+                            dirty = true;
+                            connection.snapshot()
+                        }
+                        Request::BufferAuto | Request::BufferManual { .. } => {
+                            let mut updated = config.clone();
+                            match call.request {
+                                Request::BufferManual { ms } => {
+                                    updated.buffer_mode = BufferMode::Manual;
+                                    updated.buffer_ms = ms;
+                                }
+                                _ => updated.buffer_mode = BufferMode::Auto,
+                            }
+                            if (config.buffer_mode, config.buffer_ms)
+                                != (updated.buffer_mode, updated.buffer_ms)
+                            {
+                                state.save_config(&updated)?;
+                                config = updated;
+                                *next_buffer
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner()) =
+                                    (config.buffer_mode, config.buffer_ms);
+                                window.sync_buffer(&config);
+                                window.save_feedback("已保存，下次连接生效。");
+                                dirty = true;
+                            }
+                            json!({ "mode": config.buffer_mode, "manual_ms": config.buffer_ms })
+                        }
+                        Request::Reconnect { enabled } => {
+                            if config.reconnect != *enabled {
+                                let mut updated = config.clone();
+                                updated.reconnect = *enabled;
+                                state.save_config(&updated)?;
+                                config = updated;
+                                retry.set_checked(*enabled);
+                                if let Some(active) = &job {
+                                    active.reconnect.store(*enabled, Ordering::Relaxed);
+                                    active.worker.thread().unpark();
+                                }
+                            }
+                            json!({ "reconnect": config.reconnect })
+                        }
+                        Request::AutoConnect { enabled } => {
+                            if config.auto_connect != *enabled {
+                                let mut updated = config.clone();
+                                updated.auto_connect = *enabled;
+                                state.save_config(&updated)?;
+                                config = updated;
+                                auto.set_checked(*enabled);
+                                auto_pending &= *enabled;
+                            }
+                            json!({ "auto_connect": config.auto_connect })
+                        }
+                        Request::Show | Request::Hide => {
+                            if matches!(call.request, Request::Show) {
+                                window.show();
+                            } else {
+                                window.hide();
+                            }
+                            json!({ "window_visible": window.visible() })
+                        }
+                        Request::Mark => {
+                            ensure!(
+                                mark_result.is_none(),
+                                "a dropout mark is already being saved"
+                            );
+                            let at = diagnostics::utc_ms();
+                            mark_result = Some(state.trace.mark(at)?);
+                            control_mark = Some((reply.clone(), at));
+                            mark.set_text("正在保存断音标记…");
+                            return Ok(None);
+                        }
+                        Request::OpenSummary => {
+                            ensure!(
+                                report_result.is_none(),
+                                "a dropout report is already being generated"
+                            );
+                            report_result = Some(state.trace.report()?);
+                            control_report = Some(reply.clone());
+                            report.set_text("正在生成断音诊断摘要…");
+                            return Ok(None);
+                        }
+                        Request::OpenLogs => {
+                            open_logs(state)?;
+                            json!({ "opened": true })
+                        }
+                        Request::Quit => {
+                            let _ = state.log.lifecycle("TRAY exit requested reason=control");
+                            let _ = state.log.lifecycle("TRAY loop exit reason=control");
+                            json!({ "accepted": true })
+                        }
+                    };
+                    Ok(Some(response))
+                })();
+                let requested_quit = matches!(call.request, Request::Quit) && result.is_ok();
+                match result {
+                    Ok(Some(response)) => {
+                        let _ = reply.send(Ok(response));
+                    }
+                    Err(error) => {
+                        state
+                            .log
+                            .write(format!("control request failed: {error:#}"));
+                        let _ = reply.send(Err(error));
+                    }
+                    Ok(None) => {}
+                }
+                if requested_quit {
+                    break 'tray Ok("control");
+                }
             }
             if dirty {
                 let target = target_name
@@ -621,12 +951,70 @@ fn run_with_scan(state: &State, mut config: Config, show_window: bool, scan: Sca
             }
             thread::sleep(Duration::from_millis(20));
         }
-        Ok(())
     })();
-    if let Some(job) = job {
-        job.stop();
+    let reason = match &result {
+        Ok(reason) => *reason,
+        Err(error) => {
+            let _ = state
+                .log
+                .lifecycle(format!("TRAY loop exit reason=error: {error:#}"));
+            "error"
+        }
+    };
+    let _ = state.log.lifecycle(format!(
+        "TRAY cleanup started reason={reason} stream_worker={}",
+        job.is_some()
+    ));
+    drop(control_mark);
+    drop(control_report);
+    drop(control);
+    let cleanup = job.map_or(Ok(()), Job::stop);
+    drop(tray);
+    drop(window);
+    match &cleanup {
+        Ok(()) => {
+            let _ = state
+                .log
+                .lifecycle(format!("TRAY cleanup complete reason={reason}"));
+        }
+        Err(error) => {
+            let _ = state
+                .log
+                .lifecycle(format!("TRAY cleanup failed reason={reason}: {error:#}"));
+        }
     }
-    result
+    result.map(|_| ()).and(cleanup)
+}
+
+fn windows_program(
+    directory: unsafe extern "system" fn(*mut u16, u32) -> u32,
+    program: &str,
+) -> Result<PathBuf> {
+    let mut buffer = [0u16; 260];
+    let length = unsafe { directory(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    ensure!(
+        length > 0 && length < buffer.len(),
+        "resolve Windows program directory"
+    );
+    Ok(PathBuf::from(OsString::from_wide(&buffer[..length])).join(program))
+}
+
+fn open_logs(state: &State) -> Result<()> {
+    Command::new(windows_program(GetWindowsDirectoryW, "explorer.exe")?)
+        .arg(std::path::absolute(&state.root)?)
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+    Ok(())
+}
+
+fn diagnostic_result(pending: &mut Option<mpsc::Receiver<Result<()>>>) -> Option<Result<()>> {
+    let result = match pending.as_ref()?.try_recv() {
+        Ok(result) => result,
+        Err(mpsc::TryRecvError::Empty) => return None,
+        Err(mpsc::TryRecvError::Disconnected) => Err(anyhow::anyhow!("诊断任务已退出")),
+    };
+    pending.take();
+    Some(result)
 }
 
 fn icon() -> Result<Icon> {
@@ -654,7 +1042,7 @@ fn icon() -> Result<Icon> {
 }
 
 pub fn show_error(message: &str) {
-    let title: Vec<u16> = "HomePod Cast Rust\0".encode_utf16().collect();
+    let title: Vec<u16> = "SoundBridge\0".encode_utf16().collect();
     let message: Vec<u16> = message.encode_utf16().chain([0]).collect();
     // Both strings are NUL-terminated and remain alive throughout the dialog call.
     unsafe {

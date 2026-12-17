@@ -1,6 +1,6 @@
 use super::*;
 use std::fs;
-use std::net::{Ipv4Addr, Shutdown, TcpListener};
+use std::net::{Ipv4Addr, Shutdown, TcpListener, UdpSocket};
 use std::path::Path;
 use std::ptr::null;
 use std::sync::atomic::AtomicU32;
@@ -8,7 +8,22 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
+use crate::control;
 use crate::stream::mock::{mock_device, serve_cast};
+
+pub(super) struct MenuCommands {
+    pub tray: usize,
+    pub mark: u32,
+    pub report: u32,
+    pub quit: u32,
+}
+
+impl MenuCommands {
+    fn post(&self, id: u32) -> Result<()> {
+        ensure!(unsafe { PostMessageW(self.tray as HWND, WM_COMMAND, id as usize, 0) } != 0);
+        Ok(())
+    }
+}
 
 fn wait_for(description: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(8);
@@ -56,15 +71,17 @@ fn run_case(
     root: &Path,
     show: bool,
     scan: Scan,
-    verify: impl FnOnce(HWND) -> Result<()>,
+    exit: TestExit,
+    verify: impl FnOnce(HWND, &MenuCommands) -> Result<()>,
 ) -> Result<()> {
-    let root = root.to_owned();
+    let app_root = root.to_owned();
+    let (command_tx, command_rx) = mpsc::channel();
     let app = thread::spawn(move || -> Result<()> {
-        let state = State::start(root, "tray-ui-test")?;
+        let state = State::start(app_root, "tray-ui-test")?;
         let config = state.load_config()?;
-        let result = run_with_scan(&state, config, show, scan);
-        state.finish(&result);
-        result
+        let result = run_with_scan(&state, config, show, scan, Some(command_tx));
+        let cleanup = state.finish(&result);
+        result.and(cleanup)
     });
     let mut window = null_mut();
     wait_for("native main window created", || {
@@ -83,11 +100,108 @@ fn run_case(
             }
         }
     })?;
-    let result = verify(window);
+    let commands = command_rx.recv_timeout(Duration::from_secs(2))?;
+    let result = verify(window, &commands);
     let thread = unsafe { GetWindowThreadProcessId(window, null_mut()) };
-    unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+    if result.is_err() {
+        unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
+    } else {
+        match exit {
+            TestExit::TrayMenu => {
+                commands.post(commands.quit)?;
+            }
+            TestExit::SessionEnd => {
+                const LOGOFF: isize = ENDSESSION_LOGOFF as isize;
+                ensure!(unsafe { SendMessageW(window, WM_QUERYENDSESSION, 0, LOGOFF) } == 1);
+                unsafe { SendMessageW(window, WM_ENDSESSION, 1, LOGOFF) };
+            }
+            TestExit::QuitMessage => {
+                ensure!(unsafe { PostThreadMessageW(thread, WM_QUIT, 37, 0) } != 0);
+            }
+        }
+    }
+    wait_for("tray exits after requested shutdown", || app.is_finished())?;
     app.join().expect("tray thread panicked")?;
-    result
+    result?;
+    let log = fs::read_to_string(root.join("diagnostics.log"))?;
+    let current = log.rsplit("START ").next().unwrap_or_default();
+    let reason = match exit {
+        TestExit::TrayMenu => {
+            ensure!(current.contains("TRAY exit requested reason=tray_menu"));
+            "tray_menu"
+        }
+        TestExit::SessionEnd => {
+            ensure!(current.contains("SESSION query reason=WM_QUERYENDSESSION flags=0x80000000"));
+            ensure!(current.contains("SESSION ending reason=WM_ENDSESSION flags=0x80000000"));
+            "windows_session_end"
+        }
+        TestExit::QuitMessage => {
+            ensure!(current.contains("message=WM_QUIT code=37"));
+            "WM_QUIT"
+        }
+    };
+    let mut after = current;
+    for expected in [
+        format!("TRAY loop exit reason={reason}"),
+        format!("TRAY cleanup started reason={reason}"),
+        format!("TRAY cleanup complete reason={reason}"),
+        "EXIT clean run_id=".into(),
+        "CLEANUP running marker removed".into(),
+    ] {
+        after = after
+            .split_once(&expected)
+            .with_context(|| format!("missing ordered log entry: {expected}"))?
+            .1;
+    }
+    ensure!(
+        !root.join("running.txt").exists(),
+        "marker still present after clean exit"
+    );
+    for line in current.lines().filter(|line| {
+        line.contains("WINDOW ")
+            || line.contains("TRAY ")
+            || line.contains("SESSION ")
+            || line.contains("EXIT clean")
+            || line.contains("running marker removed")
+    }) {
+        println!("{line}");
+    }
+    Ok(())
+}
+
+enum TestExit {
+    TrayMenu,
+    SessionEnd,
+    QuitMessage,
+}
+
+fn verify_hidden_stream(audio: &UdpSocket) -> Result<()> {
+    let mut packet = [0; 2048];
+    audio.set_nonblocking(true)?;
+    // Remove datagrams that may have arrived before the window hid.
+    while audio.recv(&mut packet).is_ok() {}
+    audio.set_nonblocking(false)?;
+    audio.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut previous: Option<u16> = None;
+    for _ in 0..48 {
+        let size = audio
+            .recv(&mut packet)
+            .context("receive RTP after hiding window")?;
+        ensure!(
+            size > 12 && packet[0] == 0x80 && packet[1] & 0x7f == 96,
+            "expected audio RTP"
+        );
+        let sequence = u16::from_be_bytes([packet[2], packet[3]]);
+        if let Some(previous) = previous {
+            ensure!(
+                sequence == previous.wrapping_add(1),
+                "RTP sequence discontinuity"
+            );
+        }
+        previous = Some(sequence);
+    }
+    println!("48 consecutive audio RTP packets received after main window hid");
+    Ok(())
 }
 
 #[test]
@@ -124,130 +238,281 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
             second.clone()
         }])
     });
-    run_case(&root, false, scan, |window| {
-        ensure!(
-            unsafe { IsWindowVisible(window) } == 0,
-            "tray starts hidden"
-        );
-        ensure!(
-            crate::window::show_existing(&root),
-            "activate existing instance"
-        );
-        wait_for("window opens while auto-connect is in progress", || {
-            (unsafe { IsWindowVisible(window) != 0 }) && has_text(window, "正在连接")
-        })?;
-        start_first.send(())?;
-        let event = first_event.recv_timeout(Duration::from_secs(5))?;
-        wait_for("legacy settings start in automatic mode", || {
-            has_text(window, "已连接")
-                && has_text(window, "Loopback receiver")
-                && has_text(window, "当前会话 · 自动缓冲")
-        })?;
-
-        click(window, w!("自动调整"))?;
-        click(window, w!("保存缓冲"))?;
-        wait_for("old manual value retained", || {
-            has_text(window, "下次连接使用手动缓冲 73 ms")
-        })?;
-        click(window, w!("自动调整"))?;
-        click(window, w!("保存缓冲"))?;
-        wait_for("auto setting retains manual value", || {
-            has_text(window, "下次连接使用自动缓冲")
-        })?;
-        let saved: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
-        ensure!(saved.buffer_mode == BufferMode::Auto && saved.buffer_ms == 73);
-        let before_invalid = fs::read(&config_path)?;
-        click(window, w!("自动调整"))?;
-        for invalid in ["", "14", "401"] {
-            save_buffer(window, invalid)?;
-            wait_for("invalid buffer is rejected", || {
-                has_text(window, "请输入 15–400 ms")
-            })?;
+    run_case(
+        &root,
+        false,
+        scan,
+        TestExit::QuitMessage,
+        |window, commands| {
             ensure!(
-                fs::read(&config_path)? == before_invalid,
-                "invalid buffer wrote config"
+                unsafe { IsWindowVisible(window) } == 0,
+                "tray starts hidden"
             );
-        }
-        for value in [400, 15, 195] {
-            save_buffer(window, &value.to_string())?;
-            wait_for("buffer saved for next connection", || {
+            ensure!(
+                crate::window::show_existing(&root),
+                "activate existing instance"
+            );
+            wait_for("window opens while auto-connect is in progress", || {
+                (unsafe { IsWindowVisible(window) != 0 }) && has_text(window, "正在连接")
+            })?;
+            commands.post(commands.mark)?;
+            wait_for("native tray records mark", || {
+                diagnostics::read_records(&root).is_ok_and(|(records, _)| {
+                    records
+                        .iter()
+                        .any(|record| matches!(record.detail, diagnostics::Detail::Mark))
+                })
+            })?;
+            start_first.send(())?;
+            let (event, audio) = first_event.recv_timeout(Duration::from_secs(5))?;
+            wait_for("legacy settings start in automatic mode", || {
+                has_text(window, "已连接")
+                    && has_text(window, "Loopback receiver")
+                    && has_text(window, "当前会话 · 自动缓冲")
+            })?;
+
+            let ctl = |args: &[&str]| -> Result<Value> {
+                let reply = control::invoke(&root, Request::parse(args)?)
+                    .with_context(|| format!("ctl {}", args.join(" ")))?;
+                ensure!(reply["protocol"] == 1 && reply["ok"] == true);
+                Ok(reply["data"].clone())
+            };
+            ensure!(ctl(&["devices"])?["devices"][0]["id"] == "test");
+            ensure!(ctl(&["connect", "test"])?["accepted"] == true);
+            ensure!(ctl(&["status"])?["connection"]["phase"] == "streaming");
+            ensure!(ctl(&["status"])?["connection"]["buffer_mode"] == "auto");
+            ensure!(ctl(&["auto-connect", "off"])?["auto_connect"] == false);
+            ensure!(ctl(&["auto-connect", "on"])?["auto_connect"] == true);
+            ensure!(ctl(&["reconnect", "off"])?["reconnect"] == false);
+            ensure!(ctl(&["reconnect", "on"])?["reconnect"] == true);
+            ensure!(ctl(&["window", "hide"])?["window_visible"] == false);
+            ensure!(unsafe { IsWindowVisible(window) } == 0);
+            verify_hidden_stream(&audio)?;
+            ensure!(ctl(&["window", "show"])?["window_visible"] == true);
+            ensure!(unsafe { IsWindowVisible(window) } != 0);
+            ensure!(ctl(&["buffer", "manual", "81"])?["manual_ms"] == 81);
+            wait_for("CLI changes option shown by native window", || {
                 has_text(window, "当前会话 · 自动缓冲")
-                    && has_text(window, &format!("下次连接使用手动缓冲 {value} ms"))
+                    && has_text(window, "下次连接使用手动缓冲 81 ms")
+            })?;
+            ensure!(ctl(&["status"])?["connection"]["buffer_mode"] == "auto");
+            ensure!(ctl(&["buffer", "auto"])?["manual_ms"] == 81);
+            // Restore the legacy value before testing the original native save paths.
+            ctl(&["buffer", "manual", "73"])?;
+            ctl(&["buffer", "auto"])?;
+            click(window, w!("自动调整"))?;
+            click(window, w!("保存缓冲"))?;
+            wait_for("old manual value retained", || {
+                has_text(window, "下次连接使用手动缓冲 73 ms")
+            })?;
+            click(window, w!("自动调整"))?;
+            click(window, w!("保存缓冲"))?;
+            wait_for("auto setting retains manual value", || {
+                has_text(window, "下次连接使用自动缓冲")
             })?;
             let saved: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
+            ensure!(saved.buffer_mode == BufferMode::Auto && saved.buffer_ms == 73);
+            let before_invalid = fs::read(&config_path)?;
+            click(window, w!("自动调整"))?;
+            for invalid in ["", "14", "401"] {
+                save_buffer(window, invalid)?;
+                wait_for("invalid buffer is rejected", || {
+                    has_text(window, "请输入 15–400 ms")
+                })?;
+                ensure!(
+                    fs::read(&config_path)? == before_invalid,
+                    "invalid buffer wrote config"
+                );
+            }
+            for value in [400, 15, 195] {
+                save_buffer(window, &value.to_string())?;
+                wait_for("buffer saved for next connection", || {
+                    has_text(window, "当前会话 · 自动缓冲")
+                        && has_text(window, &format!("下次连接使用手动缓冲 {value} ms"))
+                })?;
+                let saved: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
+                ensure!(
+                    saved.buffer_mode == BufferMode::Manual
+                        && saved.buffer_ms == value
+                        && saved.auto_connect
+                        && saved.reconnect
+                        && saved.target.as_deref() == Some("test"),
+                    "buffer save changed other settings"
+                );
+            }
+            ensure!(unsafe { PostMessageW(window, WM_SYSCOMMAND, SC_CLOSE as usize, 0) } != 0);
+            wait_for("close hides window", || unsafe {
+                IsWindowVisible(window) == 0
+            })?;
+            verify_hidden_stream(&audio)?;
+            let log = fs::read_to_string(root.join("diagnostics.log"))?;
             ensure!(
-                saved.buffer_mode == BufferMode::Manual
-                    && saved.buffer_ms == value
-                    && saved.auto_connect
-                    && saved.reconnect
-                    && saved.target.as_deref() == Some("test"),
-                "buffer save changed other settings"
+                log.contains("WINDOW hidden reason=WM_CLOSE") && !log.contains("TRAY loop exit")
             );
-        }
-        unsafe { PostMessageW(window, WM_CLOSE, 0, 0) };
-        wait_for("close hides window", || unsafe {
-            IsWindowVisible(window) == 0
-        })?;
-        ensure!(
-            crate::window::show_existing(&root),
-            "reopen existing window"
-        );
-        wait_for("reopened window remains connected in auto mode", || {
-            (unsafe { IsWindowVisible(window) != 0 })
-                && has_text(window, "已连接")
-                && has_text(window, "当前会话 · 自动缓冲")
-        })?;
+            ensure!(
+                root.join("running.txt").is_file(),
+                "running marker disappeared while hidden"
+            );
+            ensure!(
+                crate::window::show_existing(&root),
+                "reopen existing window"
+            );
+            wait_for("reopened window remains connected in auto mode", || {
+                (unsafe { IsWindowVisible(window) != 0 })
+                    && has_text(window, "已连接")
+                    && has_text(window, "当前会话 · 自动缓冲")
+            })?;
 
-        start_second.send(())?;
-        event.shutdown(Shutdown::Both)?;
-        wait_for("automatic reconnect delay is visible", || {
-            has_text(window, "等待重连")
-        })?;
-        // Keep the second receiver's event channel open until the user disconnects.
-        let _event = second_event.recv_timeout(Duration::from_secs(6))?;
-        wait_for("reconnected with saved buffer", || {
-            has_text(window, "已连接") && has_text(window, "当前会话 · 手动缓冲 195 ms")
-        })?;
-        click(window, w!("自动调整"))?;
-        click(window, w!("保存缓冲"))?;
-        wait_for("saving auto leaves manual session running", || {
-            has_text(window, "当前会话 · 手动缓冲 195 ms")
-                && has_text(window, "下次连接使用自动缓冲")
-        })?;
-        thread::sleep(Duration::from_millis(1_200));
-        ensure!(has_text(window, "当前会话 · 手动缓冲 195 ms"));
-        click(window, w!("断开"))?;
-        wait_for("disconnect returns to idle", || has_text(window, "已断开"))?;
-        click(window, w!("自动调整"))?;
-        click(window, w!("保存缓冲"))?;
-        wait_for("manual value retained across both directions", || {
-            has_text(window, "下次连接使用手动缓冲 195 ms")
-        })?;
-        let log = fs::read_to_string(root.join("diagnostics.log"))?;
-        ensure!(
-            log.matches("network buffer=60 ms").count() == 1
-                && log.matches("network buffer=195 ms").count() == 1,
-            "expected two scheduler starts at 60 and 195 ms"
-        );
-        Ok(())
-    })?;
+            start_second.send(())?;
+            event.shutdown(Shutdown::Both)?;
+            wait_for("automatic reconnect delay is visible", || {
+                has_text(window, "等待重连")
+            })?;
+            // Keep the second receiver's event channel open until the user disconnects.
+            let (_event, _audio) = second_event.recv_timeout(Duration::from_secs(6))?;
+            wait_for("reconnected with saved buffer", || {
+                has_text(window, "已连接") && has_text(window, "当前会话 · 手动缓冲 195 ms")
+            })?;
+            ensure!(ctl(&["status"])?["connection"]["effective_buffer_ms"] == 195);
+            ensure!(ctl(&["mark"])?["marked_at_ms"].as_u64().is_some());
+            ensure!(ctl(&["open-summary"])?["opened"] == true);
+            commands.post(commands.report)?;
+            wait_for("native tray generates readable summary", || {
+                fs::read_to_string(root.join(diagnostics::REPORT_FILE)).is_ok_and(|report| {
+                    report.contains("用户断音标记")
+                        && report.contains("计划重连")
+                        && report.contains("传输中断")
+                })
+            })?;
+            click(window, w!("自动调整"))?;
+            click(window, w!("保存缓冲"))?;
+            wait_for("saving auto leaves manual session running", || {
+                has_text(window, "当前会话 · 手动缓冲 195 ms")
+                    && has_text(window, "下次连接使用自动缓冲")
+            })?;
+            thread::sleep(Duration::from_millis(1_200));
+            ensure!(has_text(window, "当前会话 · 手动缓冲 195 ms"));
+            let disconnect =
+                unsafe { FindWindowExW(window, null_mut(), w!("Button"), w!("断开")) };
+            ensure!(!disconnect.is_null());
+            ensure!(unsafe { GetWindowLongW(disconnect, GWL_STYLE) } as u32 & WS_DISABLED == 0);
+            // Deliver the native button notification without depending on desktop focus.
+            let id = unsafe { GetDlgCtrlID(disconnect) } as usize;
+            ensure!(unsafe { PostMessageW(window, WM_COMMAND, id, disconnect as isize) } != 0);
+            wait_for("disconnect returns to idle", || has_text(window, "已断开"))?;
+            ensure!(ctl(&["status"])?["connection"]["phase"] == "disconnected");
+            ensure!(ctl(&["disconnect"])?["phase"] == "disconnected");
+            click(window, w!("自动调整"))?;
+            click(window, w!("保存缓冲"))?;
+            wait_for("manual value retained across both directions", || {
+                has_text(window, "下次连接使用手动缓冲 195 ms")
+            })?;
+            let log = fs::read_to_string(root.join("diagnostics.log"))?;
+            ensure!(
+                log.matches("network buffer=60 ms").count() == 1
+                    && log.matches("network buffer=195 ms").count() == 1,
+                "expected two scheduler starts at 60 and 195 ms"
+            );
+            Ok(())
+        },
+    )?;
     first_server.join().expect("first mock panicked")?;
     second_server.join().expect("second mock panicked")?;
 
     let mut config: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
     config.reconnect = false;
     fs::write(&config_path, serde_json::to_vec(&config)?)?;
-    run_case(&root, true, Arc::new(|| Ok(Vec::new())), |window| {
-        ensure!(
-            unsafe { IsWindowVisible(window) } != 0,
-            "manual launch opens window"
-        );
-        wait_for("unavailable target and reloaded buffer shown", || {
-            has_text(window, "连接失败")
-                && has_text(window, "未发现已选择的 HomePod")
-                && has_text(window, "195 ms")
-        })
-    })?;
+    run_case(
+        &root,
+        true,
+        Arc::new(|| Ok(Vec::new())),
+        TestExit::SessionEnd,
+        |window, _| {
+            ensure!(
+                unsafe { IsWindowVisible(window) } != 0,
+                "manual launch opens window"
+            );
+            wait_for("unavailable target and reloaded buffer shown", || {
+                has_text(window, "连接失败")
+                    && has_text(window, "未发现已选择的 HomePod")
+                    && has_text(window, "195 ms")
+            })?;
+            unsafe { SendMessageW(window, WM_ENDSESSION, 0, 0) };
+            let log = fs::read_to_string(root.join("diagnostics.log"))?;
+            ensure!(log.contains("SESSION cancelled reason=WM_ENDSESSION flags=0x00000000"));
+            ensure!(
+                unsafe { IsWindowVisible(window) } != 0,
+                "cancelled session hid the window"
+            );
+            Ok(())
+        },
+    )?;
+    config.auto_connect = false;
+    fs::write(&config_path, serde_json::to_vec(&config)?)?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let next_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let device = mock_device(&listener)?;
+    let next_device = mock_device(&next_listener)?;
+    let (sockets_tx, sockets_rx) = mpsc::channel();
+    let (next_tx, next_rx) = mpsc::channel();
+    let server = thread::spawn(move || serve_cast(listener, sockets_tx));
+    let next_server = thread::spawn(move || serve_cast(next_listener, next_tx));
+    let before = fs::read_to_string(root.join("diagnostics.log"))?.len();
+    let scans = AtomicU32::new(0);
+    run_case(
+        &root,
+        false,
+        Arc::new(move || {
+            let receiver = if scans.fetch_add(1, Ordering::Relaxed) == 0 {
+                &device
+            } else {
+                &next_device
+            };
+            Ok(vec![receiver.clone()])
+        }),
+        TestExit::TrayMenu,
+        |window, _| {
+            let ctl = |args: &[&str]| {
+                control::invoke(&root, Request::parse(args)?)
+                    .with_context(|| format!("ctl {}", args.join(" ")))
+            };
+            wait_for("CLI sees initial scan complete", || {
+                ctl(&["devices"]).is_ok_and(|reply| reply["data"]["scanning"] == false)
+            })?;
+            ensure!(ctl(&["connect", "test"])?["data"]["accepted"] == true);
+            let (_event, audio) = sockets_rx.recv_timeout(Duration::from_secs(6))?;
+            wait_for("CLI connection reaches native window", || {
+                has_text(window, "已连接")
+            })?;
+            verify_hidden_stream(&audio)?;
+            ensure!(ctl(&["refresh"])?["data"]["scanning"] == true);
+            wait_for("CLI refresh completes", || {
+                ctl(&["devices"]).is_ok_and(|reply| {
+                    reply["data"]["scanning"] == false && reply["data"]["last_result"] == "complete"
+                })
+            })?;
+            ensure!(ctl(&["reconnect", "now"])?["data"]["accepted"] == true);
+            let (_next_event, next_audio) = next_rx.recv_timeout(Duration::from_secs(6))?;
+            wait_for("CLI reconnect returns to streaming", || {
+                ctl(&["status"])
+                    .is_ok_and(|reply| reply["data"]["connection"]["phase"] == "streaming")
+            })?;
+            verify_hidden_stream(&next_audio)?;
+            Ok(())
+        },
+    )?;
+    server.join().expect("first control mock panicked")?;
+    next_server.join().expect("second control mock panicked")?;
+    let log = fs::read_to_string(root.join("diagnostics.log"))?;
+    let quit_log = &log[before..];
+    let (_, cleanup) = quit_log
+        .split_once("TRAY cleanup started reason=tray_menu stream_worker=true")
+        .context("expected active stream at tray exit")?;
+    let (_, teardown) = cleanup
+        .split_once("AirPlay TEARDOWN accepted")
+        .context("expected receiver to accept teardown during tray cleanup")?;
+    ensure!(teardown.contains("TRAY cleanup complete reason=tray_menu"));
+    println!("Active loopback receiver acknowledged TEARDOWN during tray cleanup");
     fs::remove_dir_all(root)?;
     Ok(())
 }

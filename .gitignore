@@ -1,1 +1,24 @@
 /target/
+
+# Local runtime data and reports
+logs/
+exports/
+*.log
+diagnostics.log.*
+dropout.jsonl*
+dropout-report.txt
+dropout-report.tmp
+config.json
+instance.lock
+running.txt
+
+# Credentials and internal notes
+.env
+.env.*
+credentials/
+credentials.json
+*.key
+*.pfx
+*.pem
+/UNKNOWNS.md
+/VERIFICATION.md
