@@ -30,7 +30,7 @@ use crate::diagnostics::{self, Phase, Trace};
 use crate::discovery::{self, Device};
 use crate::state::{self, BufferMode, Config, Log, State};
 use crate::stream::{self, Authorization, Busy, Source, StreamEvent};
-use crate::window::{Action, MainWindow};
+use crate::window::{Action, DeviceRow, MainWindow, StatusTone, ViewState, brand_icon_rgba};
 
 #[cfg(test)]
 #[path = "tray_tests.rs"]
@@ -81,6 +81,27 @@ impl Connection {
         match self {
             Self::Retry(error) | Self::Failed(error) => error,
             _ => "",
+        }
+    }
+
+    fn tone(&self) -> StatusTone {
+        match self {
+            Self::Disconnected | Self::Disconnecting => StatusTone::Idle,
+            Self::Connecting(..) => StatusTone::Connecting,
+            Self::Connected { .. } => StatusTone::Connected,
+            Self::Retry(_) => StatusTone::Retry,
+            Self::Failed(_) => StatusTone::Failed,
+        }
+    }
+
+    fn header_pill(&self) -> String {
+        match self {
+            Self::Connected { buffer_ms, .. } => format!("实时传输 · {buffer_ms} ms"),
+            Self::Connecting(..) => "正在连接".into(),
+            Self::Retry(_) => "等待重连".into(),
+            Self::Disconnecting => "正在断开".into(),
+            Self::Failed(_) => "连接异常".into(),
+            Self::Disconnected => format!("待机 · v{}", env!("CARGO_PKG_VERSION")),
         }
     }
 
@@ -408,7 +429,7 @@ fn run_with_scan(
         .with_menu(Box::new(menu))
         .with_icon(icon()?)
         .with_menu_on_left_click(true)
-        .with_tooltip("SoundBridge")
+        .with_tooltip("HomePod SoundBridge")
         .build()?;
     #[cfg(test)]
     if let Some(command) = menu_commands {
@@ -430,6 +451,11 @@ fn run_with_scan(
     let mut connection = Connection::Disconnected;
     let mut target_name = None;
     let mut discovery_status = "正在搜索 HomePod…";
+    let mut diag_note = if state.trace.enabled() {
+        "本地滚动记录 · 不采集音频".to_string()
+    } else {
+        "断音诊断暂不可用".to_string()
+    };
     let mut dirty = true;
     let mut mark_result = None;
     let mut report_result = None;
@@ -463,6 +489,96 @@ fn run_with_scan(
                     match action {
                         Action::Show => window.show(),
                         Action::Disconnect => disconnect_requested = true,
+                        Action::RefreshDevices => {
+                            if !scanning {
+                                refresh(scan.clone(), updates.clone())?;
+                                scanning = true;
+                                refresh_item.set_enabled(false);
+                                discovery_status = "正在搜索 HomePod…";
+                                dirty = true;
+                            }
+                        }
+                        Action::ConnectSelected => {
+                            if let Some(selected_id) = window.selected_device_id()
+                                && let Some((_, device)) = rooms
+                                    .items
+                                    .iter()
+                                    .find(|(_, device)| device.id == selected_id)
+                            {
+                                if let Some(job) = &job {
+                                    job.request_stop();
+                                    connection = Connection::Disconnecting;
+                                }
+                                auto_pending = false;
+                                disconnect_requested = false;
+                                config.target = Some(device.id.clone());
+                                state.save_config(&config)?;
+                                target_name = Some(device.name.clone());
+                                rooms.mark(&device.id);
+                                pending = Some(device.clone());
+                                dirty = true;
+                            }
+                        }
+                        Action::ToggleAutoConnect(enabled) => {
+                            if config.auto_connect != enabled {
+                                config.auto_connect = enabled;
+                                state.save_config(&config)?;
+                                auto.set_checked(enabled);
+                                auto_pending &= enabled;
+                                dirty = true;
+                            }
+                        }
+                        Action::ToggleReconnect(enabled) => {
+                            if config.reconnect != enabled {
+                                config.reconnect = enabled;
+                                state.save_config(&config)?;
+                                retry.set_checked(enabled);
+                                if let Some(job) = &job {
+                                    job.reconnect.store(config.reconnect, Ordering::Relaxed);
+                                    job.worker.thread().unpark();
+                                }
+                                dirty = true;
+                            }
+                        }
+                        Action::MarkDropout => {
+                            if mark_result.is_none() && state.trace.enabled() {
+                                match state.trace.mark(diagnostics::utc_ms()) {
+                                    Ok(result) => {
+                                        mark_result = Some(result);
+                                        mark.set_text("正在保存断音标记…");
+                                        diag_note = "正在保存断音标记…".into();
+                                    }
+                                    Err(error) => {
+                                        mark.set_text(format!("保存失败 · {error}"));
+                                        diag_note = format!("保存失败 · {error}");
+                                    }
+                                }
+                                dirty = true;
+                            }
+                        }
+                        Action::OpenSummary => {
+                            if report_result.is_none() {
+                                match state.trace.report() {
+                                    Ok(result) => {
+                                        report_result = Some(result);
+                                        report.set_text("正在生成断音诊断摘要…");
+                                        diag_note = "正在生成断音诊断摘要…".into();
+                                    }
+                                    Err(error) => {
+                                        report.set_text(format!("生成失败 · {error}"));
+                                        diag_note = format!("生成失败 · {error}");
+                                    }
+                                }
+                                dirty = true;
+                            }
+                        }
+                        Action::OpenLogs => {
+                            if let Err(error) = open_logs(state) {
+                                state.log.write(format!("open diagnostic folder: {error}"));
+                                diag_note = format!("打开日志失败 · {error}");
+                                dirty = true;
+                            }
+                        }
                         Action::SaveBuffer => {
                             let mut updated = config.clone();
                             updated.buffer_mode = window.buffer_mode();
@@ -522,9 +638,9 @@ fn run_with_scan(
                         }
                         rooms.replace(devices, config.target.as_deref())?;
                         discovery_status = if rooms.items.is_empty() {
-                            "尚未发现 HomePod。可从托盘菜单刷新设备。"
+                            "尚未发现 HomePod。可点击刷新或从托盘菜单重新扫描。"
                         } else {
-                            "可从托盘菜单选择 HomePod。"
+                            "可在下方列表或托盘菜单选择 HomePod。"
                         };
                         device
                     }
@@ -600,29 +716,43 @@ fn run_with_scan(
                 } else if event.id == *auto.id() {
                     config.auto_connect = auto.is_checked();
                     state.save_config(&config)?;
+                    window.sync_options(&config);
+                    dirty = true;
                 } else if event.id == *retry.id() {
                     config.reconnect = retry.is_checked();
                     state.save_config(&config)?;
+                    window.sync_options(&config);
                     if let Some(job) = &job {
                         job.reconnect.store(config.reconnect, Ordering::Relaxed);
                         job.worker.thread().unpark();
                     }
+                    dirty = true;
                 } else if event.id == *mark.id() && mark_result.is_none() {
                     match state.trace.mark(diagnostics::utc_ms()) {
                         Ok(result) => {
                             mark_result = Some(result);
                             mark.set_text("正在保存断音标记…");
+                            diag_note = "正在保存断音标记…".into();
                         }
-                        Err(error) => mark.set_text(format!("保存失败 · {error}")),
+                        Err(error) => {
+                            mark.set_text(format!("保存失败 · {error}"));
+                            diag_note = format!("保存失败 · {error}");
+                        }
                     }
+                    dirty = true;
                 } else if event.id == *report.id() && report_result.is_none() {
                     match state.trace.report() {
                         Ok(result) => {
                             report_result = Some(result);
                             report.set_text("正在生成断音诊断摘要…");
+                            diag_note = "正在生成断音诊断摘要…".into();
                         }
-                        Err(error) => report.set_text(format!("生成失败 · {error}")),
+                        Err(error) => {
+                            report.set_text(format!("生成失败 · {error}"));
+                            diag_note = format!("生成失败 · {error}");
+                        }
                     }
+                    dirty = true;
                 } else if event.id == *logs.id() {
                     if let Err(error) = open_logs(state) {
                         state.log.write(format!("open diagnostic folder: {error}"));
@@ -646,12 +776,19 @@ fn run_with_scan(
             }
             if let Some(result) = diagnostic_result(&mut mark_result) {
                 match &result {
-                    Ok(()) => mark.set_text("已保存 · 再次标记断音"),
-                    Err(error) => mark.set_text(format!("标记未确认 · {error}")),
+                    Ok(()) => {
+                        mark.set_text("已保存 · 再次标记断音");
+                        diag_note = "已保存断音标记 · 约 30 秒后可看完整摘要".into();
+                    }
+                    Err(error) => {
+                        mark.set_text(format!("标记未确认 · {error}"));
+                        diag_note = format!("标记未确认 · {error}");
+                    }
                 }
                 if let Some((reply, marked_at_ms)) = control_mark.take() {
                     let _ = reply.send(result.map(|()| json!({ "marked_at_ms": marked_at_ms })));
                 }
+                dirty = true;
             }
             if let Some(result) = diagnostic_result(&mut report_result) {
                 report.set_text("查看断音诊断摘要");
@@ -666,12 +803,17 @@ fn run_with_scan(
                     }
                     Ok(())
                 });
-                if let Err(error) = &opened {
-                    report.set_text(format!("摘要未打开 · {error}"));
+                match &opened {
+                    Ok(()) => diag_note = "已打开断音诊断摘要".into(),
+                    Err(error) => {
+                        report.set_text(format!("摘要未打开 · {error}"));
+                        diag_note = format!("摘要未打开 · {error}");
+                    }
                 }
                 if let Some(reply) = control_report.take() {
                     let _ = reply.send(opened.map(|()| json!({ "opened": true })));
                 }
+                dirty = true;
             }
             if disconnect_requested {
                 auto_pending = false;
@@ -817,10 +959,12 @@ fn run_with_scan(
                                 state.save_config(&updated)?;
                                 config = updated;
                                 retry.set_checked(*enabled);
+                                window.sync_options(&config);
                                 if let Some(active) = &job {
                                     active.reconnect.store(*enabled, Ordering::Relaxed);
                                     active.worker.thread().unpark();
                                 }
+                                dirty = true;
                             }
                             json!({ "reconnect": config.reconnect })
                         }
@@ -831,7 +975,9 @@ fn run_with_scan(
                                 state.save_config(&updated)?;
                                 config = updated;
                                 auto.set_checked(*enabled);
+                                window.sync_options(&config);
                                 auto_pending &= *enabled;
+                                dirty = true;
                             }
                             json!({ "auto_connect": config.auto_connect })
                         }
@@ -852,6 +998,8 @@ fn run_with_scan(
                             mark_result = Some(state.trace.mark(at)?);
                             control_mark = Some((reply.clone(), at));
                             mark.set_text("正在保存断音标记…");
+                            diag_note = "正在保存断音标记…".into();
+                            dirty = true;
                             return Ok(None);
                         }
                         Request::OpenSummary => {
@@ -862,6 +1010,8 @@ fn run_with_scan(
                             report_result = Some(state.trace.report()?);
                             control_report = Some(reply.clone());
                             report.set_text("正在生成断音诊断摘要…");
+                            diag_note = "正在生成断音诊断摘要…".into();
+                            dirty = true;
                             return Ok(None);
                         }
                         Request::OpenLogs => {
@@ -908,13 +1058,43 @@ fn run_with_scan(
                     .as_ref()
                     .is_some_and(|job| !job.stop.load(Ordering::Relaxed))
                     || pending.is_some();
-                window.render(
+                let is_connected = matches!(connection, Connection::Connected { .. });
+                let device_rows: Vec<DeviceRow> = rooms
+                    .items
+                    .iter()
+                    .map(|(_, device)| {
+                        let is_target = config
+                            .target
+                            .as_deref()
+                            .is_some_and(|id| device.id.eq_ignore_ascii_case(id));
+                        DeviceRow {
+                            id: device.id.clone(),
+                            name: device.name.clone(),
+                            model_label: friendly_model(&device.model),
+                            is_target,
+                            is_connected: is_target && is_connected,
+                        }
+                    })
+                    .collect();
+                let buffer_summary = connection.buffer_summary(&config);
+                let header_pill = connection.header_pill();
+                window.render(&ViewState {
                     target,
-                    label,
+                    status: label,
                     detail,
+                    tone: connection.tone(),
+                    header_pill: &header_pill,
                     can_disconnect,
-                    &connection.buffer_summary(&config),
-                );
+                    scanning,
+                    devices: &device_rows,
+                    buffer_status: &buffer_summary,
+                    auto_connect: config.auto_connect,
+                    reconnect: config.reconnect,
+                    diagnostics_enabled: state.trace.enabled(),
+                    mark_busy: mark_result.is_some(),
+                    report_busy: report_result.is_some(),
+                    diag_note: &diag_note,
+                });
                 disconnect.set_enabled(can_disconnect);
                 let summary = match &connection {
                     Connection::Connected {
@@ -1017,32 +1197,22 @@ fn diagnostic_result(pending: &mut Option<mpsc::Receiver<Result<()>>>) -> Option
     Some(result)
 }
 
-fn icon() -> Result<Icon> {
-    let mut pixels = vec![0; 32 * 32 * 4];
-    for y in 0_i32..32 {
-        for x in 0_i32..32 {
-            let center = (2 * x - 31).pow(2) + (2 * y - 31).pow(2);
-            if center > 30_i32.pow(2) {
-                continue;
-            }
-            let amplitude = [3, 6, 9, 6, 3];
-            let bar = (x - 6).div_euclid(4);
-            let wave = (0..5).contains(&bar)
-                && (x - 6).rem_euclid(4) < 2
-                && (y - 15).abs() <= amplitude[bar as usize];
-            let index = (y as usize * 32 + x as usize) * 4;
-            pixels[index..index + 4].copy_from_slice(if wave {
-                &[235, 251, 255, 255]
-            } else {
-                &[10, 99, 119, 255]
-            });
-        }
+fn friendly_model(model: &str) -> String {
+    match model {
+        "AudioAccessory1,1" | "AudioAccessory1,2" => "HomePod (第 1 代) · AirPlay 2".into(),
+        "AudioAccessory5,1" => "HomePod mini · AirPlay 2".into(),
+        "AudioAccessory6,1" => "HomePod (第 2 代) · AirPlay 2".into(),
+        m if m.starts_with("AudioAccessory") => "HomePod · AirPlay 2".into(),
+        other => format!("{other} · AirPlay 2"),
     }
-    Icon::from_rgba(pixels, 32, 32).context("build Windows tray icon")
+}
+
+fn icon() -> Result<Icon> {
+    Icon::from_rgba(brand_icon_rgba(32), 32, 32).context("build Windows tray icon")
 }
 
 pub fn show_error(message: &str) {
-    let title: Vec<u16> = "SoundBridge\0".encode_utf16().collect();
+    let title: Vec<u16> = "HomePod SoundBridge\0".encode_utf16().collect();
     let message: Vec<u16> = message.encode_utf16().chain([0]).collect();
     // Both strings are NUL-terminated and remain alive throughout the dialog call.
     unsafe {

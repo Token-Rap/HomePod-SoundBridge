@@ -1,23 +1,72 @@
-# SoundBridge
+# HomePod SoundBridge
 
-SoundBridge sends audio from the default Windows playback device to a single HomePod on the same local network. It supports Windows 10 version 2004 or newer on x64. Windows continues playing through its default audio device.
+**Stream Windows system audio directly to a HomePod over AirPlay 2 — built in Rust as a lightweight native Windows desktop & tray app.**
 
-## Get started
+<p align="center">
+  <img src="docs/images/hero-showcase.png" alt="HomePod SoundBridge Windows Desktop App Showcase" width="100%" />
+</p>
 
-1. Download and extract the Windows x64 ZIP from Releases. The accompanying SHA-256 file gives the expected hash of the ZIP. In PowerShell, run `Get-FileHash -Algorithm SHA256 .\SoundBridge-windows-x64.zip` to compare it.
-2. Open `SoundBridge.exe`. In the notification area, open its tray menu and select a HomePod under “连接到 HomePod”. Choose “刷新设备” to refresh the list.
-3. The main window shows the selected receiver, session state, and effective network buffer. Closing the window hides it in the notification area. Choose “打开主窗口” to show it, “断开” to stop streaming, or “退出” to close SoundBridge.
+HomePod SoundBridge captures audio from the default Windows playback device via WASAPI loopback and streams it to a single HomePod on the same local network using AirPlay 2 with NTP timing. Windows continues playing through its default audio device, and the app runs cleanly in the notification area with a modern native desktop control window and a scriptable local control CLI.
 
-The `tray` argument starts the app with the window hidden. The tray menu can start streaming to the last selected receiver whenever SoundBridge starts (“启动此程序时自动连接”), and can retry a lost connection independently (“断线重连”). Automatic reconnect is enabled by default and waits 2 to 30 seconds between attempts. SoundBridge checks whether the receiver reports a session before opening audio.
+> **Requirements:** Windows 10 version 2004 or newer (Windows 10 / Windows 11, x64) and an IPv4 HomePod on the same local network.
 
-Use automatic buffering (“自动调整”) or choose a manual value from 15 to 400 ms and select “保存缓冲”. The new mode applies on the next connection attempt, including an automatic reconnect. The active session continues using the mode selected for that attempt. Automatic mode starts at 60 ms and adapts to network timing and resend requests. Upgrading preserves the previous manual value. Existing configurations without a mode start in automatic mode.
+---
 
-## Control the tray from PowerShell
+## Highlights
 
-Run these commands from the extracted package. Pipe CLI output to `Out-String` to wait for and capture it. Successful `ctl` commands return a single JSON record with `protocol`, `ok`, and `data`. Errors appear on standard error with a nonzero exit code.
+- **Native Desktop & Tray UI** — Clean Windows 10/11 interface showing live streaming state, active effective buffer, discovered HomePods (`HomePod`, `HomePod mini`, `HomePod (2nd gen)`), one-click refresh/connect/disconnect, and synced tray controls.
+- **Adaptive & Manual Buffering (`15–400 ms`)** — Automatic mode starts at `60 ms` and adapts continuously to network timing and retransmission requests; or lock in a manual target from `15` to `400 ms`.
+- **Resilient Connection Lifecycle** — Optional auto-connect on startup (`启动时自动连接`), independent automatic reconnect with `2–30 s` backoff (`断线自动重连`), and pre-playback idle checks so active HomePod playback is respected.
+- **Privacy-First Local Dropout Diagnostics** — Mark an audio glitch directly from the main window, tray menu, or CLI and inspect a local timing/retransmission summary. All diagnostics stay on your PC; audio samples and PINs are never recorded.
+- **Agent-Ready Local CLI (`ctl`)** — Deterministic JSON IPC over user- and session-scoped Windows named pipes for PowerShell automation and AI agent skills.
+
+## Desktop Interface
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/ui-streaming.png" alt="HomePod SoundBridge actively streaming to Living Room HomePod with adaptive 60 ms buffer" width="100%" />
+      <br />
+      <sub><strong>Active Streaming</strong> — Live status badge, discovered HomePod list, adaptive 60 ms session buffer, and quick diagnostics toolbar.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/ui-ready-manual-buffer.png" alt="HomePod SoundBridge ready state with manual 80 ms buffer saved" width="100%" />
+      <br />
+      <sub><strong>Ready &amp; Manual Buffer</strong> — Switch between automatic and manual latency (15–400 ms) with instant validation and next-session preview.</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Quick Start
+
+1. **Download** the Windows x64 package (`HomePod-SoundBridge-windows-x64.zip`) and its `.sha256` checksum from [GitHub Releases](https://github.com/Token-Rap/HomePod-SoundBridge/releases).
+   Verify integrity in PowerShell:
+   ```powershell
+   Get-FileHash -Algorithm SHA256 .\HomePod-SoundBridge-windows-x64.zip
+   ```
+2. **Extract and launch `HomePodSoundBridge.exe`**. The main window opens and scans the local network for HomePod receivers automatically.
+3. **Connect to a HomePod**:
+   - Select a HomePod in the **发现的设备** list and click **连接** (or double-click a device row), or pick a receiver from the notification-area tray menu (**连接到 HomePod**).
+   - Closing the main window hides HomePod SoundBridge to the system tray without interrupting audio. Use **打开主窗口** to reopen it, **断开** to stop streaming, or **退出** to exit cleanly.
+
+### Startup & Buffer Behavior
+
+- Pass the `tray` argument (`.\HomePodSoundBridge.exe tray`) to launch directly in the notification area with the window hidden.
+- Toggle **启动时自动连接** (auto-connect on launch) and **断线自动重连** (auto-reconnect on drop, enabled by default with 2–30 s backoff) from either the main window or the tray menu. HomePod SoundBridge checks whether the receiver already reports an active session before opening audio.
+- Choose **自动调整** (automatic buffering, starting at 60 ms) or enter a manual value between `15` and `400 ms` and click **保存缓冲**. Changes apply on the next connection attempt (including automatic reconnects) while the current session keeps its active setting. Switching back to automatic preserves your previous manual value.
+
+---
+
+## Agent Skills & CLI Control (`ctl`)
+
+HomePod SoundBridge exposes a structured, local-only JSON control protocol via `HomePodSoundBridge.exe ctl ...` over a Windows named pipe restricted to the current Windows user and desktop session. This makes it straightforward to integrate with **PowerShell automation** or **local AI agent skills** (for example, letting an agent inspect connection health, switch rooms, tune buffer latency, or capture dropout markers without fragile GUI clicks).
+
+Run commands from the extracted folder. Pipe output to `Out-String` in PowerShell to wait for and capture stdout cleanly. Successful commands return a single JSON object (`protocol`, `ok`, `data`); errors write to stderr with a nonzero exit code.
 
 ```powershell
-$app = '.\SoundBridge.exe'
+$app = '.\HomePodSoundBridge.exe'
 & $app ctl status | Out-String
 & $app ctl refresh | Out-String
 & $app ctl devices | Out-String
@@ -26,38 +75,65 @@ $app = '.\SoundBridge.exe'
 & $app ctl disconnect | Out-String
 ```
 
-| Command after `SoundBridge.exe` | Action |
+| Command after `HomePodSoundBridge.exe` | Action |
 | --- | --- |
-| `ctl status` | Read phase, saved receiver and settings, effective buffer, window visibility and discovery state. |
-| `ctl devices`, `ctl refresh` | Read the tray receiver list or start discovery. Wait for `scanning` to become false and check `last_result`. |
-| `ctl connect <receiver>`, `ctl disconnect` | Start or stop the tray stream. Use the receiver ID or an exact unique name. |
-| `ctl buffer auto`, `ctl buffer manual <ms>` | Save the next connection's buffer mode. Switching to automatic retains the manual value. |
-| `ctl reconnect on`, `ctl reconnect off`, `ctl reconnect now` | Change automatic retry or request a new connection to the saved receiver currently visible in discovery. |
+| `ctl status` | Read connection phase, saved receiver and toggles, effective buffer, window visibility, and discovery state. |
+| `ctl devices`, `ctl refresh` | Read the discovered receiver list or start a fresh scan. Wait for `scanning` to become `false` and inspect `last_result`. |
+| `ctl connect <receiver>`, `ctl disconnect` | Start or stop the tray stream using a receiver ID or an exact unique display name. |
+| `ctl buffer auto`, `ctl buffer manual <ms>` | Save the next connection's buffer mode (`15..400` ms). Switching to automatic retains the manual value. |
+| `ctl reconnect on`, `ctl reconnect off`, `ctl reconnect now` | Toggle automatic retry or request an immediate reconnect to the saved receiver currently visible in discovery. |
 | `ctl auto-connect on`, `ctl auto-connect off` | Save whether the next tray launch automatically connects. |
-| `ctl window show`, `ctl window hide` | Change main window visibility. |
-| `ctl mark`, `ctl open-summary`, `ctl open-logs` | Save a dropout marker, open the current summary, or open the local diagnostics folder. |
-| `ctl quit` | Request clean cleanup and wait for the process to exit. |
-| `ctl --help`, `--help`, `--version` | Read command help or the installed version. |
+| `ctl window show`, `ctl window hide` | Show or hide the desktop control window. |
+| `ctl mark`, `ctl open-summary`, `ctl open-logs` | Save a dropout marker, open the diagnostic summary, or open the local diagnostics directory. |
+| `ctl quit` | Request clean teardown and wait for the tray process to exit. |
+| `ctl --help`, `--help`, `--version` | Print CLI help or installed version. |
 
-The tray must be running in the same Windows account and desktop session. An optional leading `--data-dir <directory>` selects a separate local profile. Use the same profile on the tray and CLI. Connect and disconnect can return while the transition is in progress. Poll `ctl status` for `streaming` or `disconnected`. Streaming means Windows accepted an audio packet from the sender. Check playback at the receiver when audible output matters. On timeout, check status before retrying. A repeated mark can record a new event.
+### Agent Integration Tips
 
-## Receiver checks and pairing
+- **Isolated profiles:** Pass a leading `--data-dir <directory>` on both the tray process and `ctl` commands to isolate config, pairing, and logs per profile.
+- **Asynchronous transitions:** `ctl connect` and `ctl disconnect` return once accepted while the session transition runs. Poll `ctl status` until `connection.phase` reaches `streaming` or `disconnected`.
+- **Audible confirmation:** `streaming` confirms Windows accepted audio packets from the sender; verify audible room playback separately when needed. On timeout, query `ctl status` before retrying.
 
-- `discover` performs a fresh discovery scan. `inspect <receiver>` reads reported AirPlay session information and volume without starting playback.
-- `pair <receiver>` completes PIN pairing once the device asks for it. Exit the tray using that profile and run the command in an interactive terminal. Enter the receiver's PIN directly in the no-echo prompt. Windows protects the saved pairing information for the current account.
-- `capture-check` opens WASAPI loopback for three seconds and reports frame counts. `stream <receiver>` runs a standalone stream until Ctrl+C. Both require the tray using the same profile to exit first.
-- `quiet-test <receiver> --idle-confirmed` sends a short low-amplitude test tone. Use it only when someone onsite confirms the receiver is idle and agrees to the test. Exit the tray using that profile before starting.
+---
 
-SoundBridge supports one IPv4 HomePod using AirPlay 2 with NTP timing. Current controls cover the sender. Stereo groups, PTP-only receivers, AirPlay 1, receiver volume, system output switching, device shared passwords and Apple account access are outside its current scope.
+## Receiver Checks & Pairing
 
-## Dropout diagnostics
+- `discover` performs a standalone mDNS discovery scan and prints available AirPlay receivers.
+- `inspect <receiver>` reads reported AirPlay session flags, software versions, and initial volume without starting playback.
+- `pair <receiver>` completes PIN pairing when a receiver requires it. Exit the tray using that profile first, run `pair` in an interactive terminal, and enter the receiver's PIN in the no-echo prompt. Credentials are encrypted with Windows DPAPI for the current user account.
+- `capture-check` opens WASAPI loopback for 3 seconds and reports captured frame counts. `stream <receiver>` runs a foreground stream until `Ctrl+C`. Exit the tray using that profile before running either command.
+- `quiet-test <receiver> --idle-confirmed` sends a brief low-amplitude verification tone. Use only when someone onsite confirms the receiver is idle and agrees to the test.
 
-When you hear a dropout, choose “标记刚才的断音” in the tray or run `ctl mark`. Once saved, the summary can show the retained data immediately. Allow about 30 seconds to collect the subsequent window before opening “查看断音诊断摘要” or running `diagnose`. Combine `diagnose` with `--last <minutes>` or `--from-ms <start> --to-ms <end>` to select a time range in UTC Unix milliseconds.
+### Current Scope
 
-SoundBridge keeps a rolling window in memory and retains short local segments around marks and detected anomalies. Summaries include captured frames, packet timing, retransmission counts, gaps and buffer changes. Diagnostics stay on the computer. Session logs may identify receivers and retain connection events. Audio samples and PINs are excluded from diagnostics.
+HomePod SoundBridge targets a single IPv4 HomePod using AirPlay 2 with NTP timing and controls the Windows sender side. Stereo pairs, PTP-only receivers, AirPlay 1, remote receiver volume control, Windows default output switching, shared device passwords, and Apple account access are outside the current scope.
 
-## Build from source
+---
 
-Use Windows x64, Rust 1.98.1 with the MSVC target, Visual Studio 2022 C++ build tools and a Windows SDK. Run `./build-release.ps1 -Verify` from the repository root. The script builds the locked dependencies, checks formatting, runs Clippy and tests, then creates the same ZIP and SHA-256 files as Windows CI. Native window and capture integration tests need a Windows desktop session with an audio endpoint.
+## Dropout Diagnostics
 
-SoundBridge is released under the MIT license. The package includes upstream and dependency notices. HomePod and AirPlay are trademarks of Apple.
+If you hear an audio glitch or dropout:
+
+1. Click **标记断音** in the main window, choose **标记刚才的断音** in the tray menu, or run `ctl mark`.
+2. Wait roughly 30 seconds so the post-event window is captured, then click **诊断摘要**, choose **查看断音诊断摘要**, or run `.\HomePodSoundBridge.exe diagnose`.
+3. Filter by time window with `diagnose --last <minutes>` or `diagnose --from-ms <start> --to-ms <end>` (UTC Unix milliseconds).
+
+HomePod SoundBridge maintains a lightweight rolling window in memory and retains short local segments around user marks and detected anomalies. Summaries break down captured frames, packet scheduling jitter, retransmission counts, gaps, and adaptive buffer changes. Diagnostics remain strictly local; audio samples and PINs are excluded.
+
+---
+
+## Build from Source
+
+Requires Windows x64, Rust `1.98.1` (`x86_64-pc-windows-msvc`), Visual Studio 2022 C++ Build Tools, and a Windows SDK.
+
+```powershell
+./build-release.ps1 -Verify
+```
+
+The build script verifies `rustfmt`, strict `clippy`, and the test suite against locked dependencies (`Cargo.lock`), builds the statically linked Windows x64 binary, and outputs `target/homepod-soundbridge-dist/HomePod-SoundBridge-windows-x64.zip` together with its `.sha256` checksum matching Windows CI. Native window and audio loopback integration tests require an interactive Windows desktop session with an active playback endpoint.
+
+---
+
+## License
+
+HomePod SoundBridge is released under the [MIT License](LICENSE). Release packages include [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and generated Cargo dependency notices. HomePod and AirPlay are trademarks of Apple Inc.

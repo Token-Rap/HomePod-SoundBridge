@@ -1,38 +1,201 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
 use std::path::Path;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows_sys::Win32::Graphics::Gdi::{
-    COLOR_WINDOW, CreateFontIndirectW, DEFAULT_GUI_FONT, DeleteObject, GetStockObject, GetSysColor,
-    GetSysColorBrush, HFONT, SetBkColor,
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{
+    DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_ROUND, DwmSetWindowAttribute,
 };
-use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, CreateBitmap, CreateCompatibleBitmap, CreateCompatibleDC,
+    CreateDIBSection, CreateFontW, CreatePen, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER, DeleteDC, DeleteObject, DrawTextW, EndPaint, FF_SWISS, FW_BOLD, FW_NORMAL,
+    FillRect, GetStockObject, HBRUSH, HDC, HFONT, HGDIOBJ, HPEN, InvalidateRect, LineTo, MoveToEx,
+    NULL_PEN, OUT_TT_PRECIS, PAINTSTRUCT, PS_SOLID, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
+    RoundRect, SRCCOPY, SelectObject, SetBkColor, SetBkMode, SetDIBitsToDevice, SetTextColor,
+    TRANSPARENT,
+};
+use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_NOPREFIX, SS_RIGHT};
+use windows_sys::Win32::UI::Controls::{
+    DRAWITEMSTRUCT, MEASUREITEMSTRUCT, ODS_DISABLED, ODS_SELECTED, ODT_BUTTON, ODT_LISTBOX,
+    WM_MOUSELEAVE,
+};
 use windows_sys::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
 use crate::state::{BUFFER_MS, BufferMode, Config, Log};
 
 const CLASS: windows_sys::core::PCWSTR = w!("HomePodCastRust.MainWindow");
-const STYLE: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
+const STYLE: WINDOW_STYLE =
+    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN;
 const ACTION: u32 = WM_APP + 1;
+
 const SAVE: usize = 101;
 const DISCONNECT: usize = 102;
 const BUFFER: usize = 103;
 const SAVE_FEEDBACK: usize = 104;
 const AUTO_BUFFER: usize = 105;
+const REFRESH_DEVICES: usize = 106;
+const CONNECT_DEVICE: usize = 107;
+const DEVICE_LIST: usize = 108;
+const AUTO_CONNECT: usize = 109;
+const RECONNECT: usize = 110;
+const MARK_DROPOUT: usize = 111;
+const OPEN_SUMMARY: usize = 112;
+const OPEN_LOGS: usize = 113;
+
+const TARGET_LABEL: usize = 201;
+const STATUS_LABEL: usize = 202;
+const DETAIL_LABEL: usize = 203;
+const BUFFER_STATUS_LABEL: usize = 204;
+const DEVICES_META_LABEL: usize = 205;
+const DIAG_NOTE_LABEL: usize = 206;
+const SECTION_LABEL: usize = 207;
+const MUTED_LABEL: usize = 208;
+
+const WINDOW_W: i32 = 520;
+const WINDOW_H: i32 = 670;
+const DEVICE_ROW_H: i32 = 46;
+
+// Light Fluent-inspired studio palette built around SoundBridge ocean teal.
+const BG_CANVAS: u32 = rgb(243, 246, 249);
+const BG_CARD: u32 = rgb(255, 255, 255);
+const BG_SUBTLE: u32 = rgb(248, 250, 252);
+const BG_DISABLED: u32 = rgb(241, 245, 249);
+const BORDER_CARD: u32 = rgb(226, 232, 240);
+const BORDER_INPUT: u32 = rgb(203, 213, 225);
+const BORDER_HOVER: u32 = rgb(148, 163, 184);
+const DIVIDER: u32 = rgb(241, 245, 249);
+
+const TEXT_PRIMARY: u32 = rgb(15, 23, 42);
+const TEXT_SECONDARY: u32 = rgb(51, 65, 85);
+const TEXT_MUTED: u32 = rgb(100, 116, 139);
+const TEXT_DISABLED: u32 = rgb(148, 163, 184);
+
+const TEAL_PRIMARY: u32 = rgb(10, 99, 119);
+const TEAL_HOVER: u32 = rgb(13, 122, 146);
+const TEAL_PRESSED: u32 = rgb(8, 79, 95);
+const TEAL_SOFT_BG: u32 = rgb(230, 244, 247);
+const TEAL_SOFT_BORDER: u32 = rgb(153, 213, 226);
+
+const EMERALD_ACCENT: u32 = rgb(16, 185, 129);
+const EMERALD_TEXT: u32 = rgb(4, 120, 87);
+const EMERALD_BG: u32 = rgb(236, 253, 245);
+const EMERALD_BORDER: u32 = rgb(167, 243, 208);
+
+const AMBER_ACCENT: u32 = rgb(245, 158, 11);
+const AMBER_TEXT: u32 = rgb(180, 83, 9);
+const AMBER_BG: u32 = rgb(255, 251, 235);
+const AMBER_BORDER: u32 = rgb(253, 230, 138);
+
+const ROSE_ACCENT: u32 = rgb(239, 68, 68);
+const ROSE_TEXT: u32 = rgb(185, 28, 28);
+const ROSE_BG: u32 = rgb(254, 242, 242);
+const ROSE_HOVER_BG: u32 = rgb(254, 226, 226);
+const ROSE_BORDER: u32 = rgb(252, 165, 165);
+
+const SLATE_ACCENT: u32 = rgb(148, 163, 184);
+
+static ORIG_BUTTON_PROC: AtomicUsize = AtomicUsize::new(0);
+
+const fn rgb(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+#[repr(usize)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ButtonKind {
+    Primary = 1,
+    Secondary = 2,
+    Subtle = 3,
+    DangerSoft = 4,
+    TealSoft = 5,
+}
+
+impl ButtonKind {
+    fn from_userdata(data: usize) -> Self {
+        match data & 0xff {
+            1 => Self::Primary,
+            2 => Self::Secondary,
+            4 => Self::DangerSoft,
+            5 => Self::TealSoft,
+            _ => Self::Subtle,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum StatusTone {
+    Idle,
+    Connecting,
+    Connected,
+    Retry,
+    Failed,
+}
+
+impl StatusTone {
+    fn colors(self) -> (u32, u32, u32, u32) {
+        // (accent, text, pill_bg, pill_border)
+        match self {
+            Self::Connected => (EMERALD_ACCENT, EMERALD_TEXT, EMERALD_BG, EMERALD_BORDER),
+            Self::Connecting | Self::Retry => (AMBER_ACCENT, AMBER_TEXT, AMBER_BG, AMBER_BORDER),
+            Self::Failed => (ROSE_ACCENT, ROSE_TEXT, ROSE_BG, ROSE_BORDER),
+            Self::Idle => (SLATE_ACCENT, TEXT_SECONDARY, BG_DISABLED, BORDER_CARD),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceRow {
+    pub id: String,
+    pub name: String,
+    pub model_label: String,
+    pub is_target: bool,
+    pub is_connected: bool,
+}
+
+pub struct ViewState<'a> {
+    pub target: &'a str,
+    pub status: &'a str,
+    pub detail: &'a str,
+    pub tone: StatusTone,
+    pub header_pill: &'a str,
+    pub can_disconnect: bool,
+    pub scanning: bool,
+    pub devices: &'a [DeviceRow],
+    pub buffer_status: &'a str,
+    pub auto_connect: bool,
+    pub reconnect: bool,
+    pub diagnostics_enabled: bool,
+    pub mark_busy: bool,
+    pub report_busy: bool,
+    pub diag_note: &'a str,
+}
 
 pub enum Action {
     SaveBuffer,
     Disconnect,
     Show,
+    RefreshDevices,
+    ConnectSelected,
+    ToggleAutoConnect(bool),
+    ToggleReconnect(bool),
+    MarkDropout,
+    OpenSummary,
+    OpenLogs,
 }
 
 pub fn show_existing(root: &Path) -> bool {
@@ -81,35 +244,300 @@ fn activation_message(root: &Path) -> Result<u32> {
     Ok(message)
 }
 
-pub struct MainWindow {
-    hwnd: HWND,
-    context: Box<WindowContext>,
-    font: HFONT,
-    target: HWND,
-    status: HWND,
-    detail: HWND,
-    auto_buffer: HWND,
-    buffer: HWND,
-    buffer_status: HWND,
-    save_status: HWND,
-    disconnect: HWND,
+/// Renders an anti-aliased 4x4 supersampled SoundBridge icon in RGBA8 format.
+pub fn brand_icon_rgba(size: u32) -> Vec<u8> {
+    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let s = size as f32;
+    let radius = s * 0.24;
+    let half = s * 0.5;
+    let inner_half = half - radius;
+
+    // Five balanced rounded soundwave bars centered inside the squircle.
+    let bar_heights = [0.22_f32, 0.42, 0.62, 0.42, 0.22];
+    let bar_spacing = s * 0.145;
+    let bar_half_w = s * 0.044;
+
+    for py in 0..size {
+        for px in 0..size {
+            let mut acc_r = 0.0_f32;
+            let mut acc_g = 0.0_f32;
+            let mut acc_b = 0.0_f32;
+            let mut acc_a = 0.0_f32;
+
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let x = px as f32 + (sx as f32 + 0.5) * 0.25;
+                    let y = py as f32 + (sy as f32 + 0.5) * 0.25;
+                    let dx = (x - half).abs() - inner_half;
+                    let dy = (y - half).abs() - inner_half;
+                    let outside = (dx.max(0.0).hypot(dy.max(0.0))) + dx.max(dy).min(0.0) - radius;
+                    if outside > 0.0 {
+                        continue;
+                    }
+
+                    // Rich vertical ocean-teal gradient with subtle top luminance.
+                    let t = (y / s).clamp(0.0, 1.0);
+                    let mut r = 16.0 * (1.0 - t) + 8.0 * t;
+                    let mut g = 132.0 * (1.0 - t) + 79.0 * t;
+                    let mut b = 158.0 * (1.0 - t) + 97.0 * t;
+
+                    if outside > -1.0 && y < half {
+                        r = (r + 18.0).min(255.0);
+                        g = (g + 22.0).min(255.0);
+                        b = (b + 24.0).min(255.0);
+                    }
+
+                    // Check rounded capsule bars.
+                    let mut in_wave = false;
+                    for (i, &bh) in bar_heights.iter().enumerate() {
+                        let cx = half + (i as f32 - 2.0) * bar_spacing;
+                        let cy = half;
+                        let half_h = (s * bh * 0.5).max(bar_half_w);
+                        let cap_h = (half_h - bar_half_w).max(0.0);
+                        let bx = (x - cx).abs();
+                        let by = ((y - cy).abs() - cap_h).max(0.0);
+                        if bx.hypot(by) <= bar_half_w {
+                            in_wave = true;
+                            break;
+                        }
+                    }
+
+                    if in_wave {
+                        r = 236.0;
+                        g = 253.0;
+                        b = 255.0;
+                    }
+
+                    acc_r += r;
+                    acc_g += g;
+                    acc_b += b;
+                    acc_a += 1.0;
+                }
+            }
+
+            let idx = ((py * size + px) * 4) as usize;
+            if acc_a > 0.0 {
+                pixels[idx] = (acc_r / acc_a).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 1] = (acc_g / acc_a).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 2] = (acc_b / acc_a).round().clamp(0.0, 255.0) as u8;
+                pixels[idx + 3] = ((acc_a / 16.0) * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    pixels
+}
+
+fn create_hicon(size: u32) -> HICON {
+    let rgba = brand_icon_rgba(size);
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = null_mut();
+    let color =
+        unsafe { CreateDIBSection(null_mut(), &info, DIB_RGB_COLORS, &mut bits, null_mut(), 0) };
+    if color.is_null() || bits.is_null() {
+        return null_mut();
+    }
+    let out =
+        unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), (size * size * 4) as usize) };
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst[0] = src[2];
+        dst[1] = src[1];
+        dst[2] = src[0];
+        dst[3] = src[3];
+    }
+    let mask_bytes = vec![0u8; ((size as usize).div_ceil(8) * (size as usize)).max(4)];
+    let mask = unsafe { CreateBitmap(size as i32, size as i32, 1, 1, mask_bytes.as_ptr().cast()) };
+    let icon_info = ICONINFO {
+        fIcon: 1,
+        xHotspot: 0,
+        yHotspot: 0,
+        hbmMask: mask,
+        hbmColor: color,
+    };
+    let icon = unsafe { CreateIconIndirect(&icon_info) };
+    unsafe {
+        DeleteObject(color);
+        if !mask.is_null() {
+            DeleteObject(mask);
+        }
+    }
+    icon
+}
+
+struct Fonts {
+    title: HFONT,
+    hero: HFONT,
+    section: HFONT,
+    body: HFONT,
+    small: HFONT,
+    badge: HFONT,
+}
+
+impl Fonts {
+    fn new(dpi: u32) -> Self {
+        let scale = |px: i32| -(px * dpi as i32 / 96);
+        let make = |px: i32, weight: i32| unsafe {
+            CreateFontW(
+                scale(px),
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET.into(),
+                OUT_TT_PRECIS.into(),
+                CLIP_DEFAULT_PRECIS.into(),
+                CLEARTYPE_QUALITY.into(),
+                (DEFAULT_PITCH | FF_SWISS) as u32,
+                w!("Microsoft YaHei UI"),
+            )
+        };
+        Self {
+            title: make(18, FW_BOLD as i32),
+            hero: make(17, FW_BOLD as i32),
+            section: make(14, FW_BOLD as i32),
+            body: make(13, FW_NORMAL as i32),
+            small: make(12, FW_NORMAL as i32),
+            badge: make(12, FW_NORMAL as i32),
+        }
+    }
+}
+
+impl Drop for Fonts {
+    fn drop(&mut self) {
+        unsafe {
+            for font in [
+                self.title,
+                self.hero,
+                self.section,
+                self.body,
+                self.small,
+                self.badge,
+            ] {
+                if !font.is_null() {
+                    DeleteObject(font);
+                }
+            }
+        }
+    }
+}
+
+struct Brushes {
+    canvas: HBRUSH,
+    card: HBRUSH,
+    disabled: HBRUSH,
+}
+
+impl Brushes {
+    fn new() -> Self {
+        unsafe {
+            Self {
+                canvas: CreateSolidBrush(BG_CANVAS),
+                card: CreateSolidBrush(BG_CARD),
+                disabled: CreateSolidBrush(BG_DISABLED),
+            }
+        }
+    }
+}
+
+impl Drop for Brushes {
+    fn drop(&mut self) {
+        unsafe {
+            for brush in [self.canvas, self.card, self.disabled] {
+                if !brush.is_null() {
+                    DeleteObject(brush);
+                }
+            }
+        }
+    }
 }
 
 struct WindowContext {
     activation: u32,
+    dpi: u32,
     log: Log,
     session_ending: Cell<bool>,
+    fonts: Fonts,
+    brushes: Brushes,
+    logo_size: u32,
+    logo_bgrx: Vec<u8>,
+    tone: Cell<StatusTone>,
+    header_pill: RefCell<String>,
+    manual_enabled: Cell<bool>,
+    save_feedback_error: Cell<bool>,
+    devices: RefCell<Vec<DeviceRow>>,
+    scanning: Cell<bool>,
+}
+
+impl WindowContext {
+    fn scale(&self, px: i32) -> i32 {
+        px * self.dpi as i32 / 96
+    }
+
+    fn rect(&self, x: i32, y: i32, w: i32, h: i32) -> RECT {
+        RECT {
+            left: self.scale(x),
+            top: self.scale(y),
+            right: self.scale(x + w),
+            bottom: self.scale(y + h),
+        }
+    }
+}
+
+pub struct MainWindow {
+    hwnd: HWND,
+    context: Box<WindowContext>,
+    icon_big: HICON,
+    icon_small: HICON,
+    target: HWND,
+    status: HWND,
+    detail: HWND,
+    disconnect: HWND,
+    devices_meta: HWND,
+    refresh_btn: HWND,
+    connect_btn: HWND,
+    device_list: HWND,
+    auto_buffer: HWND,
+    buffer: HWND,
+    buffer_status: HWND,
+    save_status: HWND,
+    auto_connect: HWND,
+    reconnect: HWND,
+    diag_note: HWND,
+    mark_btn: HWND,
+    report_btn: HWND,
 }
 
 impl MainWindow {
     pub fn new(root: &Path, config: &Config, log: Log) -> Result<Self> {
         let activation = activation_message(root)?;
-        let dpi = unsafe { GetDpiForSystem() };
+        let dpi = unsafe { GetDpiForSystem() }.max(96);
         let scale = |px: i32| px * dpi as i32 / 96;
+        let icon_big = create_hicon(32);
+        let icon_small = create_hicon(16);
         let class = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(window_proc),
+            hIcon: icon_big,
             hCursor: unsafe { LoadCursorW(null_mut(), IDC_ARROW) },
-            hbrBackground: (COLOR_WINDOW + 1) as _,
+            hbrBackground: null_mut(),
             lpszClassName: CLASS,
             ..Default::default()
         };
@@ -117,20 +545,28 @@ impl MainWindow {
         if unsafe { RegisterClassW(&class) } == 0
             && io::Error::last_os_error().raw_os_error() != Some(1410)
         {
+            unsafe {
+                if !icon_big.is_null() {
+                    DestroyIcon(icon_big);
+                }
+                if !icon_small.is_null() {
+                    DestroyIcon(icon_small);
+                }
+            }
             return Err(io::Error::last_os_error()).context("register main window class");
         }
-        let mut rect = windows_sys::Win32::Foundation::RECT {
+        let mut rect = RECT {
             left: 0,
             top: 0,
-            right: scale(440),
-            bottom: scale(350),
+            right: scale(WINDOW_W),
+            bottom: scale(WINDOW_H),
         };
         unsafe { AdjustWindowRectExForDpi(&mut rect, STYLE, 0, WS_EX_CONTROLPARENT, dpi) };
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_CONTROLPARENT,
                 CLASS,
-                w!("SoundBridge"),
+                w!("HomePod SoundBridge"),
                 STYLE,
                 CW_USEDEFAULT,
                 CW_USEDEFAULT,
@@ -143,48 +579,115 @@ impl MainWindow {
             )
         };
         if hwnd.is_null() {
-            return Err(io::Error::last_os_error()).context("create HomePod Cast main window");
+            unsafe {
+                if !icon_big.is_null() {
+                    DestroyIcon(icon_big);
+                }
+                if !icon_small.is_null() {
+                    DestroyIcon(icon_small);
+                }
+            }
+            return Err(io::Error::last_os_error())
+                .context("create HomePod SoundBridge main window");
         }
+
+        // Apply Windows 11 rounded corners and seamless caption color (safely ignored on Win 10).
+        unsafe {
+            let corner = DWMWCP_ROUND;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+                (&raw const corner).cast(),
+                size_of_val(&corner) as u32,
+            );
+            let caption = BG_CANVAS;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR as u32,
+                (&raw const caption).cast(),
+                size_of_val(&caption) as u32,
+            );
+            let caption_text = TEXT_PRIMARY;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_TEXT_COLOR as u32,
+                (&raw const caption_text).cast(),
+                size_of_val(&caption_text) as u32,
+            );
+            let border = BORDER_CARD;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_BORDER_COLOR as u32,
+                (&raw const border).cast(),
+                size_of_val(&border) as u32,
+            );
+        }
+
+        unsafe {
+            if !icon_big.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon_big as isize);
+            }
+            if !icon_small.is_null() {
+                SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon_small as isize);
+            }
+        }
+
+        let logo_size = scale(38).max(24) as u32;
+        let logo_rgba = brand_icon_rgba(logo_size);
+        let logo_bgrx = premultiply_over_bgrx(&logo_rgba, BG_CANVAS);
+
+        let context = Box::new(WindowContext {
+            activation,
+            dpi,
+            log,
+            session_ending: Cell::new(false),
+            fonts: Fonts::new(dpi),
+            brushes: Brushes::new(),
+            logo_size,
+            logo_bgrx,
+            tone: Cell::new(StatusTone::Idle),
+            header_pill: RefCell::new(format!("待机 · v{}", env!("CARGO_PKG_VERSION"))),
+            manual_enabled: Cell::new(config.buffer_mode == BufferMode::Manual),
+            save_feedback_error: Cell::new(false),
+            devices: RefCell::new(Vec::new()),
+            scanning: Cell::new(true),
+        });
+
         let mut window = Self {
             hwnd,
-            context: Box::new(WindowContext {
-                activation,
-                log,
-                session_ending: Cell::new(false),
-            }),
-            font: null_mut(),
+            context,
+            icon_big,
+            icon_small,
             target: null_mut(),
             status: null_mut(),
             detail: null_mut(),
+            disconnect: null_mut(),
+            devices_meta: null_mut(),
+            refresh_btn: null_mut(),
+            connect_btn: null_mut(),
+            device_list: null_mut(),
             auto_buffer: null_mut(),
             buffer: null_mut(),
             buffer_status: null_mut(),
             save_status: null_mut(),
-            disconnect: null_mut(),
+            auto_connect: null_mut(),
+            reconnect: null_mut(),
+            diag_note: null_mut(),
+            mark_btn: null_mut(),
+            report_btn: null_mut(),
         };
+
         // The HWND belongs to this thread. MainWindow keeps the context alive through DestroyWindow.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, (&raw const *window.context) as isize) };
-        let mut metrics = NONCLIENTMETRICSW {
-            cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
-            ..Default::default()
-        };
-        if unsafe {
-            SystemParametersInfoW(
-                SPI_GETNONCLIENTMETRICS,
-                metrics.cbSize,
-                (&mut metrics as *mut NONCLIENTMETRICSW).cast(),
-                0,
-            )
-        } != 0
-        {
-            window.font = unsafe { CreateFontIndirectW(&metrics.lfMessageFont) };
-        }
-        let font = if window.font.is_null() {
-            unsafe { GetStockObject(DEFAULT_GUI_FONT) }
-        } else {
-            window.font
-        };
-        let control = |class, title: &str, style, ex, id, [x, y, width, height]: [i32; 4]| {
+
+        let fonts = &window.context.fonts;
+        let create = |class,
+                      title: &str,
+                      style: u32,
+                      ex: u32,
+                      id: usize,
+                      font: HFONT,
+                      [x, y, width, height]: [i32; 4]| {
             let title = wide(title);
             let child = unsafe {
                 CreateWindowExW(
@@ -208,59 +711,242 @@ impl MainWindow {
             unsafe { SendMessageW(child, WM_SETFONT, font as usize, 1) };
             Ok(child)
         };
-        let label = |title, style, bounds| {
-            control(w!("Static"), title, style | SS_NOPREFIX, 0, 0_usize, bounds)
+
+        let make_button = |title: &str, id: usize, kind: ButtonKind, bounds: [i32; 4]| {
+            let btn = create(
+                w!("Button"),
+                title,
+                WS_TABSTOP | BS_OWNERDRAW as u32,
+                0,
+                id,
+                fonts.section,
+                bounds,
+            )?;
+            install_owner_button(btn, kind);
+            Ok::<HWND, anyhow::Error>(btn)
         };
-        window.target = label("", SS_ENDELLIPSIS, [24, 22, 392, 22])?;
-        window.status = label("", 0, [24, 53, 292, 22])?;
-        window.detail = label("", 0, [24, 83, 392, 56])?;
-        label("网络缓冲", 0, [24, 154, 392, 22])?;
-        window.auto_buffer = control(
-            w!("Button"),
-            "自动调整",
-            WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+
+        let make_checkbox = |title: &str, id: usize, checked: bool, bounds: [i32; 4]| {
+            let cb = create(
+                w!("Button"),
+                title,
+                WS_TABSTOP | BS_AUTOCHECKBOX as u32,
+                0,
+                id,
+                fonts.body,
+                bounds,
+            )?;
+            unsafe { SendMessageW(cb, BM_SETCHECK, usize::from(checked), 0) };
+            install_checkbox(cb);
+            Ok::<HWND, anyhow::Error>(cb)
+        };
+
+        // Card 1: Active Connection Hero (y = 72..184)
+        window.target = create(
+            w!("Static"),
+            "",
+            SS_NOPREFIX | SS_ENDELLIPSIS,
             0,
-            AUTO_BUFFER,
-            [24, 181, 392, 24],
+            TARGET_LABEL,
+            fonts.hero,
+            [42, 86, 336, 24],
         )?;
-        let auto = config.buffer_mode == BufferMode::Auto;
-        unsafe { SendMessageW(window.auto_buffer, BM_SETCHECK, usize::from(auto), 0) };
-        label("手动值", 0, [24, 222, 56, 22])?;
-        window.buffer = control(
-            w!("Edit"),
-            &config.buffer_ms.to_string(),
-            WS_TABSTOP | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32,
-            WS_EX_CLIENTEDGE,
-            BUFFER,
-            [82, 217, 80, 27],
-        )?;
-        unsafe { EnableWindow(window.buffer, (!auto).into()) };
-        label("ms", 0, [170, 222, 32, 22])?;
-        control(
-            w!("Button"),
-            "保存缓冲",
-            WS_TABSTOP,
-            0,
-            SAVE,
-            [218, 217, 100, 28],
-        )?;
-        window.disconnect = control(
-            w!("Button"),
+        window.disconnect = make_button(
             "断开",
-            WS_TABSTOP,
-            0,
             DISCONNECT,
-            [316, 48, 100, 28],
+            ButtonKind::DangerSoft,
+            [392, 84, 92, 30],
         )?;
-        window.buffer_status = label("", 0, [24, 258, 392, 48])?;
-        window.save_status = control(
+        window.status = create(
+            w!("Static"),
+            "",
+            SS_NOPREFIX | SS_ENDELLIPSIS,
+            0,
+            STATUS_LABEL,
+            fonts.body,
+            [56, 117, 322, 20],
+        )?;
+        window.detail = create(
             w!("Static"),
             "",
             SS_NOPREFIX,
             0,
-            SAVE_FEEDBACK,
-            [24, 313, 392, 28],
+            DETAIL_LABEL,
+            fonts.small,
+            [42, 141, 442, 34],
         )?;
+
+        // Card 2: Discovered Receivers (y = 196..394)
+        create(
+            w!("Static"),
+            "发现的设备",
+            SS_NOPREFIX,
+            0,
+            SECTION_LABEL,
+            fonts.section,
+            [36, 210, 86, 20],
+        )?;
+        window.devices_meta = create(
+            w!("Static"),
+            "正在扫描本地网络…",
+            SS_NOPREFIX | SS_ENDELLIPSIS,
+            0,
+            DEVICES_META_LABEL,
+            fonts.small,
+            [126, 212, 184, 18],
+        )?;
+        window.refresh_btn = make_button(
+            "刷新",
+            REFRESH_DEVICES,
+            ButtonKind::Secondary,
+            [322, 206, 74, 28],
+        )?;
+        window.connect_btn = make_button(
+            "连接",
+            CONNECT_DEVICE,
+            ButtonKind::Primary,
+            [404, 206, 80, 28],
+        )?;
+        window.device_list = create(
+            w!("ListBox"),
+            "",
+            WS_TABSTOP
+                | WS_VSCROLL
+                | (LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT) as u32,
+            0,
+            DEVICE_LIST,
+            fonts.body,
+            [38, 244, 444, 138],
+        )?;
+        unsafe {
+            SendMessageW(
+                window.device_list,
+                LB_SETITEMHEIGHT,
+                0,
+                scale(DEVICE_ROW_H) as isize,
+            );
+            EnableWindow(window.connect_btn, 0);
+        }
+
+        // Card 3: Network Buffer & Connection Options (y = 406..570)
+        create(
+            w!("Static"),
+            "网络缓冲与连接选项",
+            SS_NOPREFIX,
+            0,
+            SECTION_LABEL,
+            fonts.section,
+            [36, 418, 160, 20],
+        )?;
+        create(
+            w!("Static"),
+            "手动范围 15–400 ms",
+            SS_NOPREFIX | SS_RIGHT,
+            0,
+            MUTED_LABEL,
+            fonts.small,
+            [334, 420, 150, 18],
+        )?;
+        let auto = config.buffer_mode == BufferMode::Auto;
+        window.auto_buffer = make_checkbox("自动调整", AUTO_BUFFER, auto, [36, 448, 96, 24])?;
+        create(
+            w!("Static"),
+            "手动值",
+            SS_NOPREFIX,
+            0,
+            MUTED_LABEL,
+            fonts.body,
+            [140, 451, 46, 20],
+        )?;
+        window.buffer = create(
+            w!("Edit"),
+            &config.buffer_ms.to_string(),
+            WS_TABSTOP | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32 | ES_CENTER as u32,
+            0,
+            BUFFER,
+            fonts.body,
+            [194, 450, 62, 19],
+        )?;
+        unsafe { EnableWindow(window.buffer, (!auto).into()) };
+        create(
+            w!("Static"),
+            "ms",
+            SS_NOPREFIX,
+            0,
+            MUTED_LABEL,
+            fonts.body,
+            [270, 451, 28, 20],
+        )?;
+        make_button("保存缓冲", SAVE, ButtonKind::TealSoft, [388, 444, 96, 30])?;
+        window.buffer_status = create(
+            w!("Static"),
+            "",
+            SS_NOPREFIX,
+            0,
+            BUFFER_STATUS_LABEL,
+            fonts.small,
+            [36, 482, 448, 34],
+        )?;
+        window.save_status = create(
+            w!("Static"),
+            "",
+            SS_NOPREFIX | SS_ENDELLIPSIS,
+            0,
+            SAVE_FEEDBACK,
+            fonts.small,
+            [36, 514, 448, 18],
+        )?;
+        window.auto_connect = make_checkbox(
+            "启动时自动连接",
+            AUTO_CONNECT,
+            config.auto_connect,
+            [36, 540, 144, 24],
+        )?;
+        window.reconnect = make_checkbox(
+            "断线自动重连",
+            RECONNECT,
+            config.reconnect,
+            [196, 540, 136, 24],
+        )?;
+
+        // Card 4: Dropout Diagnostics (y = 582..652)
+        create(
+            w!("Static"),
+            "断音诊断",
+            SS_NOPREFIX,
+            0,
+            SECTION_LABEL,
+            fonts.section,
+            [36, 594, 76, 20],
+        )?;
+        window.diag_note = create(
+            w!("Static"),
+            "本地滚动记录 · 不采集音频",
+            SS_NOPREFIX | SS_ENDELLIPSIS,
+            0,
+            DIAG_NOTE_LABEL,
+            fonts.small,
+            [36, 618, 196, 18],
+        )?;
+        window.mark_btn = make_button(
+            "标记断音",
+            MARK_DROPOUT,
+            ButtonKind::TealSoft,
+            [242, 602, 78, 30],
+        )?;
+        window.report_btn = make_button(
+            "诊断摘要",
+            OPEN_SUMMARY,
+            ButtonKind::Secondary,
+            [326, 602, 78, 30],
+        )?;
+        make_button(
+            "日志目录",
+            OPEN_LOGS,
+            ButtonKind::Secondary,
+            [410, 602, 74, 30],
+        )?;
+
         Ok(window)
     }
 
@@ -280,19 +966,35 @@ impl MainWindow {
     }
 
     pub fn sync_buffer(&self, config: &Config) {
+        let manual = config.buffer_mode == BufferMode::Manual;
+        self.context.manual_enabled.set(manual);
         unsafe {
-            SendMessageW(
-                self.auto_buffer,
-                BM_SETCHECK,
-                usize::from(config.buffer_mode == BufferMode::Auto),
-                0,
-            );
-            EnableWindow(
-                self.buffer,
-                i32::from(config.buffer_mode == BufferMode::Manual),
-            );
+            SendMessageW(self.auto_buffer, BM_SETCHECK, usize::from(!manual), 0);
+            InvalidateRect(self.auto_buffer, null(), 0);
+            EnableWindow(self.buffer, i32::from(manual));
+            let frame = self.context.rect(186, 444, 78, 30);
+            InvalidateRect(self.hwnd, &frame, 0);
         }
         self.restore_manual_value(config.buffer_ms);
+    }
+
+    pub fn sync_options(&self, config: &Config) {
+        unsafe {
+            SendMessageW(
+                self.auto_connect,
+                BM_SETCHECK,
+                usize::from(config.auto_connect),
+                0,
+            );
+            InvalidateRect(self.auto_connect, null(), 0);
+            SendMessageW(
+                self.reconnect,
+                BM_SETCHECK,
+                usize::from(config.reconnect),
+                0,
+            );
+            InvalidateRect(self.reconnect, null(), 0);
+        }
     }
 
     pub fn action(&self, message: &MSG) -> Option<Action> {
@@ -303,6 +1005,13 @@ impl MainWindow {
             0 => Some(Action::Show),
             SAVE => Some(Action::SaveBuffer),
             DISCONNECT => Some(Action::Disconnect),
+            REFRESH_DEVICES => Some(Action::RefreshDevices),
+            CONNECT_DEVICE => Some(Action::ConnectSelected),
+            AUTO_CONNECT => Some(Action::ToggleAutoConnect(message.lParam != 0)),
+            RECONNECT => Some(Action::ToggleReconnect(message.lParam != 0)),
+            MARK_DROPOUT => Some(Action::MarkDropout),
+            OPEN_SUMMARY => Some(Action::OpenSummary),
+            OPEN_LOGS => Some(Action::OpenLogs),
             _ => None,
         }
     }
@@ -311,19 +1020,134 @@ impl MainWindow {
         unsafe { IsWindowVisible(self.hwnd) != 0 && IsDialogMessageW(self.hwnd, message) != 0 }
     }
 
-    pub fn render(
-        &self,
-        target: &str,
-        status: &str,
-        detail: &str,
-        can_disconnect: bool,
-        buffer_status: &str,
-    ) {
-        set_text(self.target, &format!("当前目标  {target}"));
-        set_text(self.status, status);
+    pub fn render(&self, view: &ViewState<'_>) {
+        let tone_changed = self.context.tone.replace(view.tone) != view.tone;
+        let pill_changed = {
+            let mut pill = self.context.header_pill.borrow_mut();
+            if *pill != view.header_pill {
+                pill.clear();
+                pill.push_str(view.header_pill);
+                true
+            } else {
+                false
+            }
+        };
+
+        set_text(self.target, &format!("当前目标  {}", view.target));
+        set_text(self.status, view.status);
+        let detail = if !view.detail.is_empty() {
+            view.detail
+        } else {
+            match view.tone {
+                StatusTone::Connected => "系统默认播放设备的音频正通过 AirPlay 2 实时传输。",
+                StatusTone::Connecting => "正在与接收端建立 AirPlay 2 加密会话并同步时钟…",
+                StatusTone::Retry => "正在等待自动重连至接收端…",
+                StatusTone::Failed => "请检查网络或配对状态后重试。",
+                StatusTone::Idle => {
+                    "在下方列表选择 HomePod 即可连接，也可通过系统托盘或 CLI 控制。"
+                }
+            }
+        };
         set_text(self.detail, detail);
-        unsafe { EnableWindow(self.disconnect, can_disconnect.into()) };
-        set_text(self.buffer_status, buffer_status);
+        unsafe { EnableWindow(self.disconnect, view.can_disconnect.into()) };
+        set_text(self.buffer_status, view.buffer_status);
+
+        let meta = if view.scanning {
+            "正在扫描本地网络…".to_string()
+        } else if view.devices.is_empty() {
+            "暂未发现可用设备".to_string()
+        } else {
+            format!("{} 台可用 HomePod", view.devices.len())
+        };
+        set_text(self.devices_meta, &meta);
+        set_text(
+            self.refresh_btn,
+            if view.scanning {
+                "扫描中…"
+            } else {
+                "刷新"
+            },
+        );
+        unsafe { EnableWindow(self.refresh_btn, (!view.scanning).into()) };
+
+        self.sync_device_list(view.devices, view.scanning);
+
+        unsafe {
+            SendMessageW(
+                self.auto_connect,
+                BM_SETCHECK,
+                usize::from(view.auto_connect),
+                0,
+            );
+            InvalidateRect(self.auto_connect, null(), 0);
+            SendMessageW(self.reconnect, BM_SETCHECK, usize::from(view.reconnect), 0);
+            InvalidateRect(self.reconnect, null(), 0);
+            EnableWindow(
+                self.mark_btn,
+                i32::from(view.diagnostics_enabled && !view.mark_busy),
+            );
+            EnableWindow(self.report_btn, i32::from(!view.report_busy));
+        }
+        set_text(self.diag_note, view.diag_note);
+
+        if tone_changed || pill_changed {
+            unsafe {
+                InvalidateRect(self.hwnd, null(), 0);
+                InvalidateRect(self.status, null(), 0);
+            }
+        }
+    }
+
+    fn sync_device_list(&self, devices: &[DeviceRow], scanning: bool) {
+        let scan_changed = self.context.scanning.replace(scanning) != scanning;
+        let list_changed = *self.context.devices.borrow() != devices;
+        if list_changed || scan_changed {
+            let previous_selected = self.selected_device_id();
+            *self.context.devices.borrow_mut() = devices.to_vec();
+            unsafe {
+                SendMessageW(self.device_list, LB_RESETCONTENT, 0, 0);
+                if devices.is_empty() {
+                    let placeholder = wide(if scanning {
+                        "正在搜索局域网中的 HomePod…"
+                    } else {
+                        "尚未发现可用的 HomePod"
+                    });
+                    SendMessageW(
+                        self.device_list,
+                        LB_ADDSTRING,
+                        0,
+                        placeholder.as_ptr() as isize,
+                    );
+                    SendMessageW(self.device_list, LB_SETCURSEL, usize::MAX, 0);
+                    EnableWindow(self.connect_btn, 0);
+                } else {
+                    for row in devices {
+                        let label = wide(&row.name);
+                        SendMessageW(self.device_list, LB_ADDSTRING, 0, label.as_ptr() as isize);
+                    }
+                    let selected_index = previous_selected
+                        .as_deref()
+                        .and_then(|id| devices.iter().position(|d| d.id == id))
+                        .or_else(|| devices.iter().position(|d| d.is_target))
+                        .unwrap_or(0);
+                    SendMessageW(self.device_list, LB_SETCURSEL, selected_index, 0);
+                    EnableWindow(self.connect_btn, 1);
+                }
+                InvalidateRect(self.device_list, null(), 0);
+            }
+        }
+    }
+
+    pub fn selected_device_id(&self) -> Option<String> {
+        let index = unsafe { SendMessageW(self.device_list, LB_GETCURSEL, 0, 0) };
+        if index < 0 {
+            return None;
+        }
+        self.context
+            .devices
+            .borrow()
+            .get(index as usize)
+            .map(|row| row.id.clone())
     }
 
     pub fn buffer_value(&self) -> Option<u32> {
@@ -351,7 +1175,10 @@ impl MainWindow {
     }
 
     pub fn save_feedback(&self, text: &str) {
+        let is_error = text.contains("请输入") || text.contains("失败");
+        self.context.save_feedback_error.set(is_error);
         set_text(self.save_status, text);
+        unsafe { InvalidateRect(self.save_status, null(), 0) };
     }
 
     pub fn session_ending(&self) -> bool {
@@ -363,8 +1190,227 @@ impl Drop for MainWindow {
     fn drop(&mut self) {
         unsafe {
             DestroyWindow(self.hwnd);
-            if !self.font.is_null() {
-                DeleteObject(self.font);
+            if !self.icon_big.is_null() {
+                DestroyIcon(self.icon_big);
+            }
+            if !self.icon_small.is_null() {
+                DestroyIcon(self.icon_small);
+            }
+        }
+    }
+}
+
+fn install_owner_button(hwnd: HWND, kind: ButtonKind) {
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, kind as isize);
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, owner_button_proc as *const () as isize);
+        let _ = ORIG_BUTTON_PROC.compare_exchange(
+            0,
+            prev as usize,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+fn install_checkbox(hwnd: HWND) {
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+        let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, checkbox_proc as *const () as isize);
+        let _ = ORIG_BUTTON_PROC.compare_exchange(
+            0,
+            prev as usize,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+}
+
+unsafe fn call_orig_button(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let proc_addr = ORIG_BUTTON_PROC.load(Ordering::Relaxed);
+    if proc_addr != 0 {
+        let proc: WNDPROC = Some(unsafe {
+            core::mem::transmute::<
+                usize,
+                unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+            >(proc_addr)
+        });
+        unsafe { CallWindowProcW(proc, hwnd, msg, wparam, lparam) }
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+}
+
+unsafe extern "system" fn owner_button_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_MOUSEMOVE => {
+            let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
+            if data & 0x100 == 0 {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (data | 0x100) as isize);
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut track);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            unsafe { call_orig_button(hwnd, message, wparam, lparam) }
+        }
+        WM_MOUSELEAVE => {
+            let data = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as usize;
+            if data & 0x100 != 0 {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (data & !0x100) as isize);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            unsafe { call_orig_button(hwnd, message, wparam, lparam) }
+        }
+        WM_ERASEBKGND => 1,
+        _ => unsafe { call_orig_button(hwnd, message, wparam, lparam) },
+    }
+}
+
+unsafe extern "system" fn checkbox_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match message {
+        WM_MOUSEMOVE => {
+            if unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } == 0 {
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 1);
+                    let mut track = TRACKMOUSEEVENT {
+                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                        dwFlags: TME_LEAVE,
+                        hwndTrack: hwnd,
+                        dwHoverTime: 0,
+                    };
+                    TrackMouseEvent(&mut track);
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            }
+            unsafe { call_orig_button(hwnd, message, wparam, lparam) }
+        }
+        WM_MOUSELEAVE => unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            InvalidateRect(hwnd, null(), 0);
+            call_orig_button(hwnd, message, wparam, lparam)
+        },
+        WM_ERASEBKGND => 1,
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | BM_SETCHECK | BM_SETSTATE
+        | WM_ENABLE | WM_SETFOCUS | WM_KILLFOCUS | WM_KEYDOWN | WM_KEYUP => {
+            let result = unsafe { call_orig_button(hwnd, message, wparam, lparam) };
+            unsafe { RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_UPDATENOW) };
+            result
+        }
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+            if !hdc.is_null() {
+                unsafe { paint_checkbox(hwnd, hdc) };
+                unsafe { EndPaint(hwnd, &ps) };
+            }
+            0
+        }
+        _ => unsafe { call_orig_button(hwnd, message, wparam, lparam) },
+    }
+}
+
+unsafe fn paint_checkbox(hwnd: HWND, hdc: HDC) {
+    let mut rc = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut rc) };
+    let parent = unsafe { GetParent(hwnd) };
+    let (dpi, font) = match unsafe { window_context(parent) } {
+        Some(ctx) => (ctx.dpi, ctx.fonts.body),
+        None => (96, null_mut()),
+    };
+    let scale = |px: i32| px * dpi as i32 / 96;
+
+    let bg = unsafe { CreateSolidBrush(BG_CARD) };
+    unsafe { FillRect(hdc, &rc, bg) };
+    unsafe { DeleteObject(bg) };
+
+    let checked = unsafe { call_orig_button(hwnd, BM_GETCHECK, 0, 0) } != 0;
+    let hovered = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } != 0;
+    let enabled = unsafe { GetWindowLongW(hwnd, GWL_STYLE) } as u32 & WS_DISABLED == 0;
+
+    let box_size = scale(16).max(14);
+    let box_y = (rc.bottom - box_size) / 2;
+    let box_rc = RECT {
+        left: 1,
+        top: box_y,
+        right: 1 + box_size,
+        bottom: box_y + box_size,
+    };
+
+    let (fill, border) = if !enabled {
+        (BG_DISABLED, BORDER_CARD)
+    } else if checked {
+        let teal = if hovered { TEAL_HOVER } else { TEAL_PRIMARY };
+        (teal, teal)
+    } else if hovered {
+        (TEAL_SOFT_BG, TEAL_PRIMARY)
+    } else {
+        (BG_CARD, BORDER_HOVER)
+    };
+    unsafe { fill_round_rect(hdc, box_rc, scale(4), fill, Some(border)) };
+
+    if checked {
+        let pen = unsafe { CreatePen(PS_SOLID, scale(2).max(2), BG_CARD) };
+        let old_pen = unsafe { SelectObject(hdc, pen) };
+        let x1 = box_rc.left + box_size * 24 / 100;
+        let y1 = box_rc.top + box_size * 52 / 100;
+        let x2 = box_rc.left + box_size * 44 / 100;
+        let y2 = box_rc.top + box_size * 72 / 100;
+        let x3 = box_rc.left + box_size * 78 / 100;
+        let y3 = box_rc.top + box_size * 30 / 100;
+        unsafe {
+            MoveToEx(hdc, x1, y1, null_mut());
+            LineTo(hdc, x2, y2);
+            LineTo(hdc, x3, y3);
+            SelectObject(hdc, old_pen);
+            DeleteObject(pen);
+        }
+    }
+
+    let mut text = [0u16; 128];
+    let len = unsafe { GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32) };
+    if len > 0 {
+        let mut text_rc = RECT {
+            left: box_rc.right + scale(8),
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+        };
+        let old_font = if !font.is_null() {
+            unsafe { SelectObject(hdc, font) }
+        } else {
+            null_mut()
+        };
+        unsafe {
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, if enabled { TEXT_PRIMARY } else { TEXT_DISABLED });
+            DrawTextW(
+                hdc,
+                text.as_ptr(),
+                len,
+                &mut text_rc,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            if !old_font.is_null() {
+                SelectObject(hdc, old_font);
             }
         }
     }
@@ -377,10 +1423,100 @@ unsafe extern "system" fn window_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match message {
-        WM_CTLCOLORSTATIC => unsafe {
-            SetBkColor(wparam as _, GetSysColor(COLOR_WINDOW));
-            GetSysColorBrush(COLOR_WINDOW) as LRESULT
-        },
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+                if !hdc.is_null() {
+                    unsafe { paint_main(hwnd, hdc, context) };
+                    unsafe { EndPaint(hwnd, &ps) };
+                }
+                return 0;
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_MEASUREITEM => {
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let item = unsafe { &mut *(lparam as *mut MEASUREITEMSTRUCT) };
+                if item.CtlID as usize == DEVICE_LIST {
+                    item.itemHeight = context.scale(DEVICE_ROW_H) as u32;
+                    return 1;
+                }
+            }
+            0
+        }
+        WM_DRAWITEM => {
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let item = unsafe { &*(lparam as *const DRAWITEMSTRUCT) };
+                if item.CtlType == ODT_BUTTON {
+                    unsafe { draw_owner_button(item, context) };
+                    return 1;
+                }
+                if item.CtlType == ODT_LISTBOX && item.CtlID as usize == DEVICE_LIST {
+                    unsafe { draw_device_item(item, context) };
+                    return 1;
+                }
+            }
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let hdc = wparam as HDC;
+                let child = lparam as HWND;
+                let id = unsafe { GetDlgCtrlID(child) } as usize;
+                unsafe { SetBkMode(hdc, OPAQUE_MODE) };
+                if id == BUFFER {
+                    unsafe {
+                        SetBkColor(hdc, BG_DISABLED);
+                        SetTextColor(hdc, TEXT_DISABLED);
+                    }
+                    return context.brushes.disabled as LRESULT;
+                }
+                let color = match id {
+                    TARGET_LABEL => TEXT_PRIMARY,
+                    STATUS_LABEL => context.tone.get().colors().1,
+                    SECTION_LABEL => TEXT_SECONDARY,
+                    SAVE_FEEDBACK => {
+                        if context.save_feedback_error.get() {
+                            ROSE_TEXT
+                        } else {
+                            EMERALD_TEXT
+                        }
+                    }
+                    BUFFER_STATUS_LABEL => TEXT_SECONDARY,
+                    _ => TEXT_MUTED,
+                };
+                unsafe {
+                    SetBkColor(hdc, BG_CARD);
+                    SetTextColor(hdc, color);
+                }
+                return context.brushes.card as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_CTLCOLOREDIT => {
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let hdc = wparam as HDC;
+                unsafe {
+                    SetBkColor(hdc, BG_CARD);
+                    SetTextColor(hdc, TEXT_PRIMARY);
+                }
+                return context.brushes.card as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
+        WM_CTLCOLORLISTBOX => {
+            if let Some(context) = unsafe { window_context(hwnd) } {
+                let hdc = wparam as HDC;
+                unsafe {
+                    SetBkColor(hdc, BG_CARD);
+                    SetTextColor(hdc, TEXT_PRIMARY);
+                }
+                return context.brushes.card as LRESULT;
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
+        }
         WM_CLOSE => {
             unsafe { ShowWindow(hwnd, SW_HIDE) };
             if let Some(context) = unsafe { window_context(hwnd) } {
@@ -415,10 +1551,26 @@ unsafe extern "system" fn window_proc(
         }
         WM_COMMAND
             if (wparam >> 16) == BN_CLICKED as usize
-                && matches!(wparam & 0xffff, SAVE | DISCONNECT) =>
+                && matches!(
+                    wparam & 0xffff,
+                    SAVE | DISCONNECT
+                        | REFRESH_DEVICES
+                        | CONNECT_DEVICE
+                        | MARK_DROPOUT
+                        | OPEN_SUMMARY
+                        | OPEN_LOGS
+                ) =>
         {
             // Queue the action so the tray loop owns all config and connection changes.
             unsafe { PostMessageW(hwnd, ACTION, wparam & 0xffff, 0) };
+            0
+        }
+        WM_COMMAND
+            if (wparam >> 16) == BN_CLICKED as usize
+                && matches!(wparam & 0xffff, AUTO_CONNECT | RECONNECT) =>
+        {
+            let checked = unsafe { SendMessageW(lparam as HWND, BM_GETCHECK, 0, 0) } != 0;
+            unsafe { PostMessageW(hwnd, ACTION, wparam & 0xffff, isize::from(checked)) };
             0
         }
         WM_COMMAND if (wparam >> 16) == BN_CLICKED as usize && wparam & 0xffff == AUTO_BUFFER => {
@@ -426,6 +1578,11 @@ unsafe extern "system" fn window_proc(
                 let automatic = SendMessageW(lparam as HWND, BM_GETCHECK, 0, 0) != 0;
                 EnableWindow(GetDlgItem(hwnd, BUFFER as i32), (!automatic).into());
                 SetWindowTextW(GetDlgItem(hwnd, SAVE_FEEDBACK as i32), w!(""));
+                if let Some(context) = window_context(hwnd) {
+                    context.manual_enabled.set(!automatic);
+                    let frame = context.rect(186, 444, 78, 30);
+                    InvalidateRect(hwnd, &frame, 0);
+                }
             }
             0
         }
@@ -434,6 +1591,10 @@ unsafe extern "system" fn window_proc(
             if !feedback.is_null() {
                 unsafe { SetWindowTextW(feedback, w!("")) };
             }
+            0
+        }
+        WM_COMMAND if (wparam >> 16) == LBN_DBLCLK as usize && (wparam & 0xffff) == DEVICE_LIST => {
+            unsafe { PostMessageW(hwnd, ACTION, CONNECT_DEVICE, 0) };
             0
         }
         0xc000..=0xffff
@@ -446,8 +1607,606 @@ unsafe extern "system" fn window_proc(
     }
 }
 
+const OPAQUE_MODE: i32 = 2;
+
+unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
+    let mut client = RECT::default();
+    unsafe { GetClientRect(hwnd, &mut client) };
+    let w = (client.right - client.left).max(1);
+    let h = (client.bottom - client.top).max(1);
+
+    let mem_dc = unsafe { CreateCompatibleDC(hdc) };
+    let bmp = unsafe { CreateCompatibleBitmap(hdc, w, h) };
+    let old_bmp = unsafe { SelectObject(mem_dc, bmp) };
+
+    // 1. Canvas fill.
+    unsafe { FillRect(mem_dc, &client, ctx.brushes.canvas) };
+
+    // 2. Top Brand Header (y = 14..60).
+    let logo_x = ctx.scale(20);
+    let logo_y = ctx.scale(16);
+    unsafe { blit_bgrx(mem_dc, logo_x, logo_y, ctx.logo_size, &ctx.logo_bgrx) };
+
+    unsafe {
+        SetBkMode(mem_dc, TRANSPARENT as i32);
+        let old_font = SelectObject(mem_dc, ctx.fonts.title);
+        SetTextColor(mem_dc, TEXT_PRIMARY);
+        let mut title_rc = ctx.rect(68, 15, 250, 23);
+        let title = wide("HomePod SoundBridge");
+        DrawTextW(
+            mem_dc,
+            title.as_ptr(),
+            -1,
+            &mut title_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        SelectObject(mem_dc, ctx.fonts.small);
+        SetTextColor(mem_dc, TEXT_MUTED);
+        let mut sub_rc = ctx.rect(68, 39, 250, 18);
+        let sub = wide("Windows 系统音频 · AirPlay 2");
+        DrawTextW(
+            mem_dc,
+            sub.as_ptr(),
+            -1,
+            &mut sub_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+
+        // Top-right live status pill.
+        let (accent, pill_text_color, pill_bg, pill_border) = ctx.tone.get().colors();
+        let pill_text = ctx.header_pill.borrow();
+        let pill_w = ((pill_text.chars().count() as i32) * 9 + 42).clamp(112, 178);
+        let pill_rc = ctx.rect(WINDOW_W - 20 - pill_w, 21, pill_w, 28);
+        fill_round_rect(mem_dc, pill_rc, ctx.scale(14), pill_bg, Some(pill_border));
+
+        let dot_d = ctx.scale(8);
+        let dot_x = pill_rc.left + ctx.scale(12);
+        let dot_y = (pill_rc.top + pill_rc.bottom - dot_d) / 2;
+        fill_aa_circle(mem_dc, dot_x, dot_y, dot_d as u32, accent, pill_bg);
+
+        SelectObject(mem_dc, ctx.fonts.badge);
+        SetTextColor(mem_dc, pill_text_color);
+        let mut label_rc = RECT {
+            left: dot_x + dot_d + ctx.scale(7),
+            top: pill_rc.top,
+            right: pill_rc.right - ctx.scale(10),
+            bottom: pill_rc.bottom,
+        };
+        let pill_wide = wide(&pill_text);
+        DrawTextW(
+            mem_dc,
+            pill_wide.as_ptr(),
+            -1,
+            &mut label_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+        SelectObject(mem_dc, old_font);
+    }
+
+    // 3. Cards.
+    let card_radius = ctx.scale(12);
+    let card1 = ctx.rect(20, 72, 480, 112);
+    let card2 = ctx.rect(20, 196, 480, 198);
+    let card3 = ctx.rect(20, 406, 480, 164);
+    let card4 = ctx.rect(20, 582, 480, 70);
+    for card in [card1, card2, card3, card4] {
+        unsafe { fill_round_rect(mem_dc, card, card_radius, BG_CARD, Some(BORDER_CARD)) };
+    }
+
+    // Card 1 vertical accent stripe & anti-aliased status dot.
+    let (accent, _, _, _) = ctx.tone.get().colors();
+    let stripe = ctx.rect(28, 86, 4, 84);
+    unsafe { fill_round_rect(mem_dc, stripe, ctx.scale(2), accent, None) };
+    let status_dot_d = ctx.scale(8);
+    unsafe {
+        fill_aa_circle(
+            mem_dc,
+            ctx.scale(42),
+            ctx.scale(123),
+            status_dot_d as u32,
+            accent,
+            BG_CARD,
+        )
+    };
+
+    // Card 2 device list subtle border container.
+    let list_frame = ctx.rect(36, 242, 448, 142);
+    unsafe { fill_round_rect(mem_dc, list_frame, ctx.scale(8), BG_CARD, Some(BORDER_CARD)) };
+
+    // Card 3 rounded manual buffer input box & subtle horizontal divider.
+    let manual = ctx.context_manual();
+    let input_frame = ctx.rect(186, 444, 78, 30);
+    unsafe {
+        fill_round_rect(
+            mem_dc,
+            input_frame,
+            ctx.scale(6),
+            if manual { BG_CARD } else { BG_DISABLED },
+            Some(if manual { BORDER_INPUT } else { BORDER_CARD }),
+        );
+    }
+    let divider_rc = ctx.rect(36, 534, 448, 1);
+    let div_brush = unsafe { CreateSolidBrush(DIVIDER) };
+    unsafe {
+        FillRect(mem_dc, &divider_rc, div_brush);
+        DeleteObject(div_brush);
+    }
+
+    unsafe {
+        BitBlt(hdc, 0, 0, w, h, mem_dc, 0, 0, SRCCOPY);
+        SelectObject(mem_dc, old_bmp);
+        DeleteObject(bmp);
+        DeleteDC(mem_dc);
+    }
+}
+
+impl WindowContext {
+    fn context_manual(&self) -> bool {
+        self.manual_enabled.get()
+    }
+}
+
+unsafe fn draw_owner_button(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
+    let hdc = item.hDC;
+    let rc = item.rcItem;
+    let disabled = item.itemState & ODS_DISABLED != 0;
+    let pressed = item.itemState & ODS_SELECTED != 0;
+    let data = unsafe { GetWindowLongPtrW(item.hwndItem, GWLP_USERDATA) } as usize;
+    let kind = ButtonKind::from_userdata(data);
+    let hovered = !disabled && (data & 0x100 != 0);
+
+    // Paint clean card surface behind rounded corners.
+    unsafe { FillRect(hdc, &rc, ctx.brushes.card) };
+
+    let (fill, border, text_color) = if disabled {
+        (BG_DISABLED, Some(BORDER_CARD), TEXT_DISABLED)
+    } else {
+        match kind {
+            ButtonKind::Primary => {
+                let bg = if pressed {
+                    TEAL_PRESSED
+                } else if hovered {
+                    TEAL_HOVER
+                } else {
+                    TEAL_PRIMARY
+                };
+                (bg, None, BG_CARD)
+            }
+            ButtonKind::TealSoft => {
+                let bg = if pressed {
+                    rgb(207, 234, 240)
+                } else if hovered {
+                    rgb(218, 239, 244)
+                } else {
+                    TEAL_SOFT_BG
+                };
+                (bg, Some(TEAL_SOFT_BORDER), TEAL_PRIMARY)
+            }
+            ButtonKind::DangerSoft => {
+                let bg = if pressed {
+                    rgb(254, 202, 202)
+                } else if hovered {
+                    ROSE_HOVER_BG
+                } else {
+                    ROSE_BG
+                };
+                (bg, Some(ROSE_BORDER), ROSE_TEXT)
+            }
+            ButtonKind::Secondary => {
+                let bg = if pressed {
+                    BG_DISABLED
+                } else if hovered {
+                    BG_SUBTLE
+                } else {
+                    BG_CARD
+                };
+                let brd = if hovered { BORDER_HOVER } else { BORDER_INPUT };
+                (bg, Some(brd), TEXT_PRIMARY)
+            }
+            ButtonKind::Subtle => {
+                let bg = if pressed {
+                    BORDER_CARD
+                } else if hovered {
+                    BG_DISABLED
+                } else {
+                    BG_SUBTLE
+                };
+                (bg, Some(BORDER_CARD), TEXT_SECONDARY)
+            }
+        }
+    };
+
+    unsafe { fill_round_rect(hdc, rc, ctx.scale(7), fill, border) };
+
+    let mut text = [0u16; 64];
+    let len = unsafe { GetWindowTextW(item.hwndItem, text.as_mut_ptr(), text.len() as i32) };
+    if len > 0 {
+        let mut text_rc = rc;
+        if pressed {
+            text_rc.top += 1;
+            text_rc.bottom += 1;
+        }
+        unsafe {
+            let old_font = SelectObject(hdc, ctx.fonts.badge);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, text_color);
+            DrawTextW(
+                hdc,
+                text.as_ptr(),
+                len,
+                &mut text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_font);
+        }
+    }
+}
+
+unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
+    let hdc = item.hDC;
+    let rc = item.rcItem;
+    unsafe { FillRect(hdc, &rc, ctx.brushes.card) };
+
+    let devices = ctx.devices.borrow();
+    if devices.is_empty() {
+        let msg = wide(if ctx.scanning.get() {
+            "正在搜索局域网中的 HomePod…"
+        } else {
+            "尚未发现可用的 HomePod · 请点击右上角“刷新”"
+        });
+        let mut text_rc = rc;
+        unsafe {
+            let old_font = SelectObject(hdc, ctx.fonts.small);
+            SetBkMode(hdc, TRANSPARENT as i32);
+            SetTextColor(hdc, TEXT_MUTED);
+            DrawTextW(
+                hdc,
+                msg.as_ptr(),
+                -1,
+                &mut text_rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+            );
+            SelectObject(hdc, old_font);
+        }
+        return;
+    }
+
+    let Some(row) = devices.get(item.itemID as usize) else {
+        return;
+    };
+
+    let selected = item.itemState & ODS_SELECTED != 0;
+    let pad_x = ctx.scale(4);
+    let pad_y = ctx.scale(2);
+    let inner = RECT {
+        left: rc.left + pad_x,
+        top: rc.top + pad_y,
+        right: rc.right - pad_x,
+        bottom: rc.bottom - pad_y,
+    };
+
+    if selected {
+        unsafe {
+            fill_round_rect(
+                hdc,
+                inner,
+                ctx.scale(8),
+                TEAL_SOFT_BG,
+                Some(TEAL_SOFT_BORDER),
+            );
+        }
+    } else if row.is_connected {
+        unsafe {
+            fill_round_rect(hdc, inner, ctx.scale(8), EMERALD_BG, Some(EMERALD_BORDER));
+        }
+    }
+
+    // Minimalist HomePod speaker badge on the left.
+    let badge_d = ctx.scale(28);
+    let badge_x = inner.left + ctx.scale(10);
+    let badge_y = (inner.top + inner.bottom - badge_d) / 2;
+    let badge_bg = if row.is_connected {
+        rgb(209, 250, 229)
+    } else if selected || row.is_target {
+        rgb(207, 236, 243)
+    } else {
+        BG_DISABLED
+    };
+    let glyph_color = if row.is_connected {
+        EMERALD_TEXT
+    } else if selected || row.is_target {
+        TEAL_PRIMARY
+    } else {
+        TEXT_MUTED
+    };
+    let row_bg = if selected {
+        TEAL_SOFT_BG
+    } else if row.is_connected {
+        EMERALD_BG
+    } else {
+        BG_CARD
+    };
+    unsafe {
+        fill_aa_circle(hdc, badge_x, badge_y, badge_d as u32, badge_bg, row_bg);
+        // Speaker mini-capsule inside circle.
+        let body = RECT {
+            left: badge_x + badge_d * 29 / 100,
+            top: badge_y + badge_d * 26 / 100,
+            right: badge_x + badge_d * 71 / 100,
+            bottom: badge_y + badge_d * 76 / 100,
+        };
+        fill_round_rect(hdc, body, ctx.scale(4), glyph_color, None);
+        // Subtle top touch-ring highlight.
+        let ring = RECT {
+            left: badge_x + badge_d * 38 / 100,
+            top: badge_y + badge_d * 33 / 100,
+            right: badge_x + badge_d * 62 / 100,
+            bottom: badge_y + badge_d * 39 / 100,
+        };
+        fill_round_rect(hdc, ring, ctx.scale(2), badge_bg, None);
+    }
+
+    // Right status pill inside the row.
+    let right_margin = inner.right - ctx.scale(10);
+    let badge_w = ctx.scale(72);
+    let text_right = right_margin - badge_w - ctx.scale(8);
+
+    if row.is_connected {
+        let pill_h = ctx.scale(22);
+        let pill_y = (inner.top + inner.bottom - pill_h) / 2;
+        let pill_rc = RECT {
+            left: right_margin - badge_w,
+            top: pill_y,
+            right: right_margin,
+            bottom: pill_y + pill_h,
+        };
+        unsafe {
+            fill_round_rect(
+                hdc,
+                pill_rc,
+                ctx.scale(11),
+                EMERALD_BG,
+                Some(EMERALD_BORDER),
+            );
+            draw_single_line(
+                hdc,
+                ctx.fonts.badge,
+                EMERALD_TEXT,
+                "正在播放",
+                pill_rc,
+                DT_CENTER,
+            );
+        }
+    } else if row.is_target {
+        let pill_h = ctx.scale(22);
+        let pill_y = (inner.top + inner.bottom - pill_h) / 2;
+        let pill_rc = RECT {
+            left: right_margin - badge_w,
+            top: pill_y,
+            right: right_margin,
+            bottom: pill_y + pill_h,
+        };
+        unsafe {
+            fill_round_rect(
+                hdc,
+                pill_rc,
+                ctx.scale(11),
+                TEAL_SOFT_BG,
+                Some(TEAL_SOFT_BORDER),
+            );
+            draw_single_line(
+                hdc,
+                ctx.fonts.badge,
+                TEAL_PRIMARY,
+                "上次选择",
+                pill_rc,
+                DT_CENTER,
+            );
+        }
+    } else if selected {
+        let hint_rc = RECT {
+            left: right_margin - badge_w,
+            top: inner.top,
+            right: right_margin,
+            bottom: inner.bottom,
+        };
+        unsafe {
+            draw_single_line(
+                hdc,
+                ctx.fonts.small,
+                TEAL_PRIMARY,
+                "双击连接",
+                hint_rc,
+                DT_RIGHT,
+            );
+        }
+    }
+
+    // Device display name + model subtitle.
+    let text_left = badge_x + badge_d + ctx.scale(10);
+    let name_rc = RECT {
+        left: text_left,
+        top: inner.top + ctx.scale(3),
+        right: text_right,
+        bottom: inner.top + ctx.scale(23),
+    };
+    let model_rc = RECT {
+        left: text_left,
+        top: inner.top + ctx.scale(22),
+        right: text_right,
+        bottom: inner.bottom - ctx.scale(2),
+    };
+    unsafe {
+        draw_single_line(
+            hdc,
+            ctx.fonts.body,
+            TEXT_PRIMARY,
+            &row.name,
+            name_rc,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        draw_single_line(
+            hdc,
+            ctx.fonts.small,
+            TEXT_MUTED,
+            &row.model_label,
+            model_rc,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+    }
+}
+
+unsafe fn draw_single_line(
+    hdc: HDC,
+    font: HFONT,
+    color: u32,
+    text: &str,
+    mut rc: RECT,
+    align: u32,
+) {
+    let old_font = unsafe { SelectObject(hdc, font) };
+    let wide_text = wide(text);
+    unsafe {
+        SetBkMode(hdc, TRANSPARENT as i32);
+        SetTextColor(hdc, color);
+        DrawTextW(
+            hdc,
+            wide_text.as_ptr(),
+            -1,
+            &mut rc,
+            align | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+        SelectObject(hdc, old_font);
+    }
+}
+
+unsafe fn fill_round_rect(hdc: HDC, rc: RECT, radius: i32, fill: u32, border: Option<u32>) {
+    let brush = unsafe { CreateSolidBrush(fill) };
+    let (pen, owned_pen): (HPEN, bool) = match border {
+        Some(color) => (unsafe { CreatePen(PS_SOLID, 1, color) }, true),
+        None => (unsafe { GetStockObject(NULL_PEN) as HPEN }, false),
+    };
+    let old_brush = unsafe { SelectObject(hdc, brush as HGDIOBJ) };
+    let old_pen = unsafe { SelectObject(hdc, pen as HGDIOBJ) };
+    let diam = (radius * 2).max(2);
+    let adjust = i32::from(border.is_none());
+    unsafe {
+        RoundRect(
+            hdc,
+            rc.left,
+            rc.top,
+            rc.right + adjust,
+            rc.bottom + adjust,
+            diam,
+            diam,
+        );
+        SelectObject(hdc, old_brush);
+        SelectObject(hdc, old_pen);
+        DeleteObject(brush);
+        if owned_pen {
+            DeleteObject(pen);
+        }
+    }
+}
+
+unsafe fn fill_aa_circle(hdc: HDC, x: i32, y: i32, diameter: u32, color: u32, bg: u32) {
+    let size = diameter.max(2);
+    let mut bgrx = vec![0u8; (size * size * 4) as usize];
+    let fg_r = (color & 0xff) as f32;
+    let fg_g = ((color >> 8) & 0xff) as f32;
+    let fg_b = ((color >> 16) & 0xff) as f32;
+    let bg_r = (bg & 0xff) as f32;
+    let bg_g = ((bg >> 8) & 0xff) as f32;
+    let bg_b = ((bg >> 16) & 0xff) as f32;
+    let center = size as f32 * 0.5;
+    let radius = center - 0.35;
+
+    for py in 0..size {
+        for px in 0..size {
+            let mut hits = 0.0_f32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let dx = (px as f32 + (sx as f32 + 0.5) * 0.25) - center;
+                    let dy = (py as f32 + (sy as f32 + 0.5) * 0.25) - center;
+                    if dx.hypot(dy) <= radius {
+                        hits += 1.0;
+                    }
+                }
+            }
+            let a = hits / 16.0;
+            let inv = 1.0 - a;
+            let idx = ((py * size + px) * 4) as usize;
+            bgrx[idx] = (fg_b * a + bg_b * inv).round().clamp(0.0, 255.0) as u8;
+            bgrx[idx + 1] = (fg_g * a + bg_g * inv).round().clamp(0.0, 255.0) as u8;
+            bgrx[idx + 2] = (fg_r * a + bg_r * inv).round().clamp(0.0, 255.0) as u8;
+            bgrx[idx + 3] = 255;
+        }
+    }
+    unsafe { blit_bgrx(hdc, x, y, size, &bgrx) };
+}
+
+fn premultiply_over_bgrx(rgba: &[u8], bg_colorref: u32) -> Vec<u8> {
+    let bg_r = (bg_colorref & 0xff) as f32;
+    let bg_g = ((bg_colorref >> 8) & 0xff) as f32;
+    let bg_b = ((bg_colorref >> 16) & 0xff) as f32;
+    let mut out = vec![0u8; rgba.len()];
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = src[3] as f32 / 255.0;
+        let inv = 1.0 - a;
+        let r = (src[0] as f32 * a + bg_r * inv).round().clamp(0.0, 255.0) as u8;
+        let g = (src[1] as f32 * a + bg_g * inv).round().clamp(0.0, 255.0) as u8;
+        let b = (src[2] as f32 * a + bg_b * inv).round().clamp(0.0, 255.0) as u8;
+        dst[0] = b;
+        dst[1] = g;
+        dst[2] = r;
+        dst[3] = 255;
+    }
+    out
+}
+
+unsafe fn blit_bgrx(hdc: HDC, x: i32, y: i32, size: u32, bgrx: &[u8]) {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let _ = POINT::default();
+    unsafe {
+        SetDIBitsToDevice(
+            hdc,
+            x,
+            y,
+            size,
+            size,
+            0,
+            0,
+            0,
+            size,
+            bgrx.as_ptr().cast(),
+            &info,
+            DIB_RGB_COLORS,
+        );
+    }
+}
+
 // Only call on the window's owning thread while handling a message for this HWND.
 unsafe fn window_context<'a>(hwnd: HWND) -> Option<&'a WindowContext> {
+    if hwnd.is_null() {
+        return None;
+    }
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowContext).as_ref() }
 }
 
