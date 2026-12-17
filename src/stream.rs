@@ -1,6 +1,5 @@
 // RTP timeline based on GeoAtom/HomePodCast v1.2.3 (MIT, Geo Gu), and
 // AirPlay 2 control messages based on pyatv (MIT, Pierre Ståhl).
-use std::collections::VecDeque;
 use std::io::{Cursor, ErrorKind};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::sync::{
@@ -46,6 +45,10 @@ const QUIET_READY_TIMEOUT: Duration = Duration::from_millis(2_250);
 const QUIET_DRAIN: Duration = Duration::from_secs(1);
 const QUIET_PEAK: f32 = 0.031_622_78;
 const PACKET_BYTES: usize = 12 + PCM_BYTES + 16 + 8;
+const RETRANSMIT_BACKLOG: usize = 1_024;
+const MAX_RESEND_DATAGRAMS_PER_POLL: usize = 64;
+const MAX_RESEND_COUNT: u16 = 128;
+const MAX_RESEND_PACKETS_PER_POLL: u64 = 128;
 const FEEDBACK: Duration = Duration::from_secs(2);
 const GROW_STEP_FRAMES: u64 = 4;
 const PLIST: &[(&str, &str)] = &[("Content-Type", "application/x-apple-binary-plist")];
@@ -538,13 +541,44 @@ impl Receiver {
     }
 }
 
+#[derive(Clone)]
+struct CachedPacket {
+    sequence: u16,
+    packet: [u8; PACKET_BYTES],
+}
+
+struct RetransmitCache {
+    slots: Box<[Option<CachedPacket>]>,
+}
+
+impl RetransmitCache {
+    fn new() -> Self {
+        const { assert!(RETRANSMIT_BACKLOG.is_power_of_two()) };
+        Self {
+            slots: vec![None; RETRANSMIT_BACKLOG].into_boxed_slice(),
+        }
+    }
+
+    fn insert(&mut self, sequence: u16, packet: [u8; PACKET_BYTES]) {
+        self.slots[usize::from(sequence) & (RETRANSMIT_BACKLOG - 1)] =
+            Some(CachedPacket { sequence, packet });
+    }
+
+    fn get(&self, sequence: u16) -> Option<&[u8; PACKET_BYTES]> {
+        self.slots[usize::from(sequence) & (RETRANSMIT_BACKLOG - 1)]
+            .as_ref()
+            .filter(|entry| entry.sequence == sequence)
+            .map(|entry| &entry.packet)
+    }
+}
+
 struct Rtp {
     cipher: ChaCha20Poly1305,
     sequence: u16,
     nonce: u64,
     ssrc: u32,
     first: bool,
-    backlog: VecDeque<(u16, [u8; PACKET_BYTES])>,
+    backlog: RetransmitCache,
 }
 
 impl Rtp {
@@ -555,7 +589,7 @@ impl Rtp {
             nonce: 0,
             ssrc,
             first: true,
-            backlog: VecDeque::with_capacity(256),
+            backlog: RetransmitCache::new(),
         })
     }
 
@@ -579,10 +613,7 @@ impl Rtp {
             .map_err(|_| anyhow!("AirPlay RTP encryption failed"))?;
         tail[..16].copy_from_slice(&tag);
         tail[16..].copy_from_slice(&suffix);
-        if self.backlog.len() == 256 {
-            self.backlog.pop_front();
-        }
-        self.backlog.push_back((self.sequence, packet));
+        self.backlog.insert(self.sequence, packet);
         self.sequence = self.sequence.wrapping_add(1);
         self.first = false;
         Ok(packet)
@@ -592,20 +623,24 @@ impl Rtp {
         let mut request = [0; 256];
         let mut requested = 0;
         let mut sent = 0;
-        for _ in 0..4 {
+        for _ in 0..MAX_RESEND_DATAGRAMS_PER_POLL {
+            if requested >= MAX_RESEND_PACKETS_PER_POLL {
+                break;
+            }
             match control.recv(&mut request) {
                 Ok(8) if request[0] >> 6 == 2 && request[1] & 0x7f == 0x55 => {
                     let start = u16::from_be_bytes([request[4], request[5]]);
-                    let count = u16::from_be_bytes([request[6], request[7]]).min(16);
+                    let count = u16::from_be_bytes([request[6], request[7]]).min(MAX_RESEND_COUNT);
+                    if count == 0 {
+                        continue;
+                    }
                     requested += u64::from(count);
                     window.resend_requests += 1;
                     window.resend_requested_packets += u64::from(count);
                     window.first_resend_ms.get_or_insert(now);
                     for offset in 0..count {
                         let seq = start.wrapping_add(offset);
-                        if let Some((_, old)) =
-                            self.backlog.iter().rev().find(|(saved, _)| *saved == seq)
-                        {
+                        if let Some(old) = self.backlog.get(seq) {
                             let mut reply = [0; PACKET_BYTES + 4];
                             reply[..2].copy_from_slice(&[0x80, 0xd6]);
                             reply[2..4].copy_from_slice(&seq.to_be_bytes());
@@ -627,7 +662,14 @@ impl Rtp {
                     }
                 }
                 Ok(_) => (),
-                Err(err) if err.kind() == ErrorKind::WouldBlock => break,
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        ErrorKind::WouldBlock | ErrorKind::ConnectionReset
+                    ) =>
+                {
+                    break;
+                }
                 Err(err) if err.kind() == ErrorKind::Interrupted => continue,
                 Err(err) => return Err(err).context("receive AirPlay retransmission requests"),
             }
@@ -997,7 +1039,7 @@ impl Receiver {
             if let Some(adaptive) = &mut buffer.automatic
                 && requested != 0
             {
-                adaptive.resend(Instant::now());
+                adaptive.resend(Instant::now(), requested);
             }
             let now = Instant::now();
             let elapsed = now - origin;
@@ -1225,6 +1267,122 @@ mod tests {
         assert_eq!(&first[PACKET_BYTES - 8..], &[0; 8]);
         assert_eq!(&second[PACKET_BYTES - 8..], &1_u64.to_le_bytes());
         assert_ne!(&first[12..12 + PCM_BYTES], &second[12..12 + PCM_BYTES]);
+        Ok(())
+    }
+
+    #[test]
+    fn retransmit_cache_retains_multi_second_history_and_handles_wraparound() -> Result<()> {
+        let key = ChaCha20Poly1305::new((&[5; 32]).into());
+        let mut rtp = Rtp::new(key, 42)?;
+        let start_seq = u16::MAX.wrapping_sub(250);
+        rtp.sequence = start_seq;
+
+        // Generate 1,100 packets (~8.78 seconds at 352 frames / 44.1 kHz) spanning u16 wrap-around.
+        let mut generated = Vec::with_capacity(1_100);
+        for index in 0..1_100_u32 {
+            let seq = start_seq.wrapping_add(index as u16);
+            let fill = (index % 251) as u8;
+            let packet = rtp.packet(index * FRAMES as u32, &[fill; PCM_BYTES])?;
+            generated.push((seq, packet));
+        }
+
+        // The most recent RETRANSMIT_BACKLOG (1,024 packets = ~8.17 seconds) must all be cache hits.
+        let evicted = generated.len() - RETRANSMIT_BACKLOG;
+        for (seq, expected) in &generated[evicted..] {
+            assert_eq!(
+                rtp.backlog.get(*seq),
+                Some(expected),
+                "expected cache hit for sequence {seq}"
+            );
+        }
+        // Packets older than RETRANSMIT_BACKLOG must cleanly miss without aliasing to newer slots.
+        for (seq, _) in &generated[..evicted] {
+            assert_eq!(
+                rtp.backlog.get(*seq),
+                None,
+                "expected evicted sequence {seq} to miss cache"
+            );
+        }
+        assert_eq!(
+            rtp.backlog.get(rtp.sequence.wrapping_sub(2_000)),
+            None,
+            "far-past sequence must miss cache"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn resend_serves_30_packet_bursts_from_four_seconds_ago_with_100_percent_hit() -> Result<()> {
+        use std::net::Ipv4Addr;
+
+        let key = ChaCha20Poly1305::new((&[9; 32]).into());
+        let mut rtp = Rtp::new(key, 77)?;
+        let start_seq = u16::MAX.wrapping_sub(15);
+        rtp.sequence = start_seq;
+
+        // Send 560 packets (~4.47 seconds) so the earliest packets sit >4 seconds in the past
+        // (well past the legacy 256-packet / 2.04-second eviction cliff) and wrap u16::MAX -> 0.
+        let mut generated = Vec::with_capacity(560);
+        for index in 0..560_u32 {
+            let seq = start_seq.wrapping_add(index as u16);
+            let packet = rtp.packet(index * FRAMES as u32, &[(index & 0xff) as u8; PCM_BYTES])?;
+            generated.push((seq, packet));
+        }
+
+        let sender_control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let receiver_control = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        sender_control.connect(receiver_control.local_addr()?)?;
+        sender_control.set_nonblocking(true)?;
+        receiver_control.set_read_timeout(Some(Duration::from_secs(2)))?;
+
+        // Case 1: 30 individual 1-packet RTCP retransmit requests from ~4.4 seconds ago across wrap-around.
+        for (seq, _) in &generated[..30] {
+            let [hi, lo] = seq.to_be_bytes();
+            receiver_control.send_to(
+                &[0x80, 0xd5, 0, 1, hi, lo, 0, 1],
+                sender_control.local_addr()?,
+            )?;
+        }
+        let mut window = Window::default();
+        let (requested, sent) = rtp.resend(&sender_control, &mut window, 1_000)?;
+        assert_eq!(requested, 30);
+        assert_eq!(sent, 30);
+        assert_eq!(window.resend_requests, 30);
+        assert_eq!(window.resend_requested_packets, 30);
+        assert_eq!(window.resend_sent, 30);
+        assert_eq!(window.resend_unavailable, 0);
+
+        let mut reply = [0; PACKET_BYTES + 4];
+        for (seq, expected) in &generated[..30] {
+            let size = receiver_control.recv(&mut reply)?;
+            assert_eq!(size, PACKET_BYTES + 4);
+            assert_eq!(&reply[..2], &[0x80, 0xd6]);
+            assert_eq!(&reply[2..4], &seq.to_be_bytes());
+            assert_eq!(&reply[4..], expected);
+        }
+
+        // Case 2: Single multi-packet RTCP request asking for 30 consecutive packets across wrap-around.
+        let [hi, lo] = start_seq.to_be_bytes();
+        receiver_control.send_to(
+            &[0x80, 0xd5, 0, 1, hi, lo, 0, 30],
+            sender_control.local_addr()?,
+        )?;
+        let mut burst_window = Window::default();
+        let (requested, sent) = rtp.resend(&sender_control, &mut burst_window, 2_000)?;
+        assert_eq!(requested, 30);
+        assert_eq!(sent, 30);
+        assert_eq!(burst_window.resend_requests, 1);
+        assert_eq!(burst_window.resend_requested_packets, 30);
+        assert_eq!(burst_window.resend_sent, 30);
+        assert_eq!(burst_window.resend_unavailable, 0);
+
+        for (seq, expected) in &generated[..30] {
+            let size = receiver_control.recv(&mut reply)?;
+            assert_eq!(size, PACKET_BYTES + 4);
+            assert_eq!(&reply[..2], &[0x80, 0xd6]);
+            assert_eq!(&reply[2..4], &seq.to_be_bytes());
+            assert_eq!(&reply[4..], expected);
+        }
         Ok(())
     }
 
