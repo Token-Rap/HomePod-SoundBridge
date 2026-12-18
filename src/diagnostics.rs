@@ -27,6 +27,8 @@ pub const WINDOW: Duration = Duration::from_secs(5);
 pub const CONTEXT: Duration = Duration::from_secs(30);
 const AUTO_COOLDOWN: Duration = Duration::from_secs(120);
 const MARK_COOLDOWN: Duration = Duration::from_secs(1);
+const RECENT_ACTIVE_SOUND: Duration = Duration::from_secs(30);
+const LOW_SLACK_MS: i32 = 80;
 const RING_LIMIT: usize = 128;
 const QUEUE_LIMIT: usize = 64;
 pub const FILE_LIMIT: u64 = 2 * 1024 * 1024;
@@ -113,7 +115,19 @@ pub struct Window {
     #[serde(default)]
     pub reanchor_count: u64,
     pub sent_packets: u64,
+    #[serde(default)]
+    pub primary_attempted: u64,
+    #[serde(default)]
+    pub primary_delayed: u64,
     pub udp_unsent_packets: u64,
+    #[serde(default)]
+    pub primary_unsent_would_block: u64,
+    #[serde(default)]
+    pub primary_unsent_interrupted: u64,
+    #[serde(default)]
+    pub primary_unsent_other: u64,
+    #[serde(default)]
+    pub primary_expired: u64,
     pub resend_requests: u64,
     pub resend_requested_packets: u64,
     pub resend_sent: u64,
@@ -123,6 +137,10 @@ pub struct Window {
     pub resend_duplicates: u64,
     #[serde(default)]
     pub resend_stale: u64,
+    #[serde(default)]
+    pub resend_stale_unique: u64,
+    #[serde(default)]
+    pub resend_stale_retries: u64,
     #[serde(default)]
     pub resend_evicted: u64,
     #[serde(default)]
@@ -138,6 +156,8 @@ pub struct Window {
     pub first_resend_ms: Option<u64>,
     pub capture_frames: u64,
     pub capture_discontinuities: u64,
+    #[serde(default)]
+    pub capture_trims: u64,
     pub queue_min_frames: Option<usize>,
     pub queue_max_frames: Option<usize>,
     pub queue_dropped_frames: u64,
@@ -151,6 +171,8 @@ pub struct Window {
     pub capture_wait_errors: u64,
     #[serde(default)]
     pub capture_stale_clears: u64,
+    #[serde(default)]
+    pub capture_fades: u64,
     pub first_padding_ms: Option<u64>,
     pub silent_capture_packets: u64,
     pub nonzero_capture_packets: u64,
@@ -175,51 +197,194 @@ impl Window {
         );
     }
 
-    fn anomaly(&self) -> bool {
+    pub fn bypasses_cooldown(&self) -> bool {
+        self.udp_unsent_packets != 0
+    }
+
+    pub fn anomaly_with_context(&self, recent_active_sound: bool) -> bool {
         self.schedule_max_us >= 40_000
             || self.submit_max_us >= 40_000
             || self.post_send_max_us >= 40_000
             || self.skipped_packets != 0
             || self.reanchor_count != 0
             || self.udp_unsent_packets != 0
+            || self.primary_delayed != 0
             || self.resend_unavailable != 0
             || self.resend_udp_unsent != 0
             || self.resend_requested_packets >= 8
             || self.resend_stale != 0
+            || self.resend_stale_unique != 0
             || self.capture_wait_errors != 0
-            || (self.nonzero_capture_packets != 0 && self.padding_packets >= 12)
+            || (recent_active_sound
+                && (self.capture_discontinuities != 0
+                    || self.capture_trims != 0
+                    || self.padding_packets != 0))
+            || (self.rtt_timeouts >= 2
+                && (self
+                    .resend_min_slack_ms
+                    .is_some_and(|slack| slack <= LOW_SLACK_MS)
+                    || (recent_active_sound && self.buffer_saturated && self.rtt_timeouts >= 3)))
+    }
+
+    pub fn anomaly(&self) -> bool {
+        self.anomaly_with_context(self.nonzero_capture_packets != 0)
+    }
+
+    pub fn severity_score(&self) -> u64 {
+        let mut score = 0_u64;
+        score = score.saturating_add(self.udp_unsent_packets.saturating_mul(100_000));
+        score = score.saturating_add(self.reanchor_count.saturating_mul(50_000));
+        score = score.saturating_add(self.capture_wait_errors.saturating_mul(20_000));
+        score = score.saturating_add(self.skipped_packets.saturating_mul(10_000));
+        score = score.saturating_add(self.capture_discontinuities.saturating_mul(10_000));
+        score = score.saturating_add(self.resend_unavailable.saturating_mul(5_000));
+        score = score.saturating_add(self.resend_udp_unsent.saturating_mul(5_000));
+        score = score.saturating_add(self.capture_trims.saturating_mul(5_000));
+        score = score.saturating_add(self.resend_stale_unique.saturating_mul(2_000));
+        score = score.saturating_add(self.padding_packets.saturating_mul(2_000));
+        score = score.saturating_add(self.primary_delayed.saturating_mul(1_000));
+        score = score.saturating_add(self.resend_stale.saturating_mul(500));
+        score = score.saturating_add(u64::from(self.rtt_timeouts).saturating_mul(500));
+        score = score.saturating_add(self.resend_requested_packets.saturating_mul(100));
+        let max_latency_ms = u64::from(
+            self.schedule_max_us
+                .max(self.submit_max_us)
+                .max(self.post_send_max_us)
+                / 1_000,
+        );
+        score = score.saturating_add(max_latency_ms);
+        if let Some(slack) = self.resend_min_slack_ms
+            && slack < 0
+        {
+            score = score.saturating_add(slack.unsigned_abs() as u64 * 10);
+        }
+        score
     }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct CompactSummary {
     pub reason: String,
+    #[serde(default)]
+    pub first_start_ms: Option<u64>,
+    #[serde(default)]
+    pub last_end_ms: Option<u64>,
     pub windows: u64,
     pub suppressed_anomalies: u64,
+    #[serde(default)]
+    pub primary_attempted: u64,
+    #[serde(default)]
+    pub sent_packets: u64,
+    #[serde(default)]
+    pub primary_delayed: u64,
+    #[serde(default)]
+    pub udp_unsent_packets: u64,
+    #[serde(default)]
+    pub primary_unsent_would_block: u64,
+    #[serde(default)]
+    pub primary_unsent_interrupted: u64,
+    #[serde(default)]
+    pub primary_unsent_other: u64,
+    #[serde(default)]
+    pub primary_expired: u64,
     pub late_packets: u64,
     pub skipped_packets: u64,
     pub reanchor_count: u64,
     pub resend_requested_packets: u64,
+    #[serde(default)]
+    pub resend_sent: u64,
     pub resend_unavailable: u64,
     pub resend_stale: u64,
+    #[serde(default)]
+    pub resend_stale_unique: u64,
+    #[serde(default)]
+    pub resend_stale_retries: u64,
+    #[serde(default)]
+    pub resend_udp_unsent: u64,
+    #[serde(default)]
+    pub padding_packets: u64,
+    #[serde(default)]
+    pub idle_padding_packets: u64,
+    #[serde(default)]
+    pub startup_padding_packets: u64,
+    #[serde(default)]
+    pub capture_trims: u64,
+    #[serde(default)]
+    pub capture_discontinuities: u64,
+    #[serde(default)]
+    pub capture_stale_clears: u64,
+    #[serde(default)]
+    pub capture_fades: u64,
+    #[serde(default)]
+    pub rtt_timeouts: u32,
     pub schedule_max_us: u32,
     pub submit_max_us: u32,
+    #[serde(default)]
+    pub post_send_max_us: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_window: Option<Box<Window>>,
 }
 
 impl CompactSummary {
+    fn absorb_time_bounds(&mut self, start_ms: u64, end_ms: u64) {
+        self.first_start_ms = Some(
+            self.first_start_ms
+                .map_or(start_ms, |min| min.min(start_ms)),
+        );
+        self.last_end_ms = Some(self.last_end_ms.map_or(end_ms, |max| max.max(end_ms)));
+    }
+
+    fn absorb_event(&mut self, at_ms: u64) {
+        self.suppressed_anomalies += 1;
+        self.absorb_time_bounds(at_ms, at_ms);
+    }
+
     fn absorb_window(&mut self, window: &Window, suppressed: bool) {
         self.windows += 1;
         if suppressed {
             self.suppressed_anomalies += 1;
         }
+        let end_ms = window.start_ms.saturating_add(window.duration_ms);
+        self.absorb_time_bounds(window.start_ms, end_ms);
+        self.primary_attempted += window.primary_attempted;
+        self.sent_packets += window.sent_packets;
+        self.primary_delayed += window.primary_delayed;
+        self.udp_unsent_packets += window.udp_unsent_packets;
+        self.primary_unsent_would_block += window.primary_unsent_would_block;
+        self.primary_unsent_interrupted += window.primary_unsent_interrupted;
+        self.primary_unsent_other += window.primary_unsent_other;
+        self.primary_expired += window.primary_expired;
         self.late_packets += window.late_packets;
         self.skipped_packets += window.skipped_packets;
         self.reanchor_count += window.reanchor_count;
         self.resend_requested_packets += window.resend_requested_packets;
+        self.resend_sent += window.resend_sent;
         self.resend_unavailable += window.resend_unavailable;
         self.resend_stale += window.resend_stale;
+        self.resend_stale_unique += window.resend_stale_unique;
+        self.resend_stale_retries += window.resend_stale_retries;
+        self.resend_udp_unsent += window.resend_udp_unsent;
+        self.padding_packets += window.padding_packets;
+        self.idle_padding_packets += window.idle_padding_packets;
+        self.startup_padding_packets += window.startup_padding_packets;
+        self.capture_trims += window.capture_trims;
+        self.capture_discontinuities += window.capture_discontinuities;
+        self.capture_stale_clears += window.capture_stale_clears;
+        self.capture_fades += window.capture_fades;
+        self.rtt_timeouts = self.rtt_timeouts.saturating_add(window.rtt_timeouts);
         self.schedule_max_us = self.schedule_max_us.max(window.schedule_max_us);
         self.submit_max_us = self.submit_max_us.max(window.submit_max_us);
+        self.post_send_max_us = self.post_send_max_us.max(window.post_send_max_us);
+        if suppressed || window.anomaly() {
+            let candidate = window.severity_score();
+            let replace = self
+                .worst_window
+                .as_ref()
+                .is_none_or(|existing| candidate > existing.severity_score());
+            if replace {
+                self.worst_window = Some(Box::new(window.clone()));
+            }
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -430,6 +595,7 @@ struct Collector {
     until: Option<Instant>,
     last_auto: Option<Instant>,
     last_mark: Option<Instant>,
+    last_active_sound: Option<Instant>,
     lost: u64,
     cooldown_summary: CompactSummary,
     session_summary: CompactSummary,
@@ -446,6 +612,7 @@ impl Collector {
             until: None,
             last_auto: None,
             last_mark: None,
+            last_active_sound: None,
             lost: 0,
             cooldown_summary: CompactSummary {
                 reason: "cooldown_anomalies".into(),
@@ -521,15 +688,23 @@ impl Collector {
         if record.mode.is_some() {
             self.last_mode = record.mode;
         }
-        let (auto, mark, durable) = match &record.detail {
+        let (auto, bypass_cooldown, mark, durable) = match &record.detail {
             Detail::Window { window } => {
-                let anomaly = window.anomaly();
+                let recent_active = window.nonzero_capture_packets != 0
+                    || self
+                        .last_active_sound
+                        .is_some_and(|at| now.saturating_duration_since(at) <= RECENT_ACTIVE_SOUND);
+                if window.nonzero_capture_packets != 0 {
+                    self.last_active_sound = Some(now);
+                }
+                let anomaly = window.anomaly_with_context(recent_active);
+                let bypass = window.bypasses_cooldown();
                 self.session_summary.absorb_window(window, false);
-                (anomaly, false, false)
+                (anomaly, bypass, false, false)
             }
-            Detail::Event { phase, .. } => (phase.triggers(), false, phase.durable()),
-            Detail::Summary { .. } => (false, false, false),
-            Detail::Mark => (false, true, true),
+            Detail::Event { phase, .. } => (phase.triggers(), false, false, phase.durable()),
+            Detail::Summary { .. } => (false, false, false, false),
+            Detail::Mark => (false, false, true, true),
         };
         let width = match &record.detail {
             Detail::Window { window } => Duration::from_millis(window.duration_ms).min(WINDOW),
@@ -537,9 +712,10 @@ impl Collector {
         };
         let active = self.until.is_some_and(|until| now <= until + width);
         let automatic = auto
-            && self
-                .last_auto
-                .is_none_or(|last| now - last >= AUTO_COOLDOWN);
+            && (bypass_cooldown
+                || self
+                    .last_auto
+                    .is_none_or(|last| now - last >= AUTO_COOLDOWN));
         if mark
             && self
                 .last_mark
@@ -562,7 +738,7 @@ impl Collector {
         if auto && !active && !automatic && !mark {
             match &record.detail {
                 Detail::Window { window } => self.cooldown_summary.absorb_window(window, true),
-                Detail::Event { .. } => self.cooldown_summary.suppressed_anomalies += 1,
+                Detail::Event { .. } => self.cooldown_summary.absorb_event(record.at_ms),
                 _ => {}
             }
         }

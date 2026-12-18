@@ -341,3 +341,350 @@ fn report_surfaces_run_version_coverage_stale_mark_across_runs_and_flush_status(
     fs::remove_dir_all(root)?;
     Ok(())
 }
+
+#[test]
+fn triggers_cover_one_packet_holes_discontinuity_trim_and_low_slack_timeouts() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("homepod-diag-triggers-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let start = Instant::now();
+    let run = Uuid::new_v4();
+    let trace = Trace {
+        sender: None,
+        run,
+        attempt: 1,
+        mode: Some(Mode::Auto),
+    };
+    let t0 = 1_700_000_000_000_u64;
+
+    // 1. Isolated one-packet non-idle pad during active sound triggers auto-save.
+    let one_pad_active = Window {
+        start_ms: t0,
+        duration_ms: 5_000,
+        nonzero_capture_packets: 624,
+        padding_packets: 1,
+        ..Window::default()
+    };
+    assert!(one_pad_active.anomaly());
+
+    // 2. Same single pad during pure silence with NO recent active sound does NOT trigger.
+    let one_pad_silent = Window {
+        start_ms: t0,
+        duration_ms: 5_000,
+        silent_capture_packets: 624,
+        padding_packets: 1,
+        ..Window::default()
+    };
+    assert!(!one_pad_silent.anomaly());
+
+    // 3. Discontinuity or trim in the window immediately AFTER recent active sound triggers via Collector.
+    let mut collector = Collector::new(root.clone(), FILE_LIMIT);
+    collector.record(
+        start,
+        trace.at(
+            t0 + 5_000,
+            Detail::Window {
+                window: Box::new(Window {
+                    start_ms: t0,
+                    duration_ms: 5_000,
+                    nonzero_capture_packets: 625,
+                    sent_packets: 625,
+                    primary_attempted: 625,
+                    ..Window::default()
+                }),
+            },
+        ),
+        0,
+    )?;
+    assert!(!root.join(DATA_FILE).exists());
+
+    // 10 s later (within 30 s recent active sound): 1 pad with 0 nonzero in this window triggers!
+    collector.record(
+        start + Duration::from_secs(10),
+        trace.at(
+            t0 + 15_000,
+            Detail::Window {
+                window: Box::new(Window {
+                    start_ms: t0 + 10_000,
+                    duration_ms: 5_000,
+                    padding_packets: 1,
+                    ..Window::default()
+                }),
+            },
+        ),
+        0,
+    )?;
+    let (saved, _) = read_records(&root)?;
+    assert!(saved.iter().any(|r| r.automatic_trigger));
+
+    // 4. Discontinuity and trim during active sound trigger.
+    assert!(
+        Window {
+            nonzero_capture_packets: 100,
+            capture_discontinuities: 1,
+            ..Window::default()
+        }
+        .anomaly()
+    );
+    assert!(
+        Window {
+            nonzero_capture_packets: 100,
+            capture_trims: 1,
+            ..Window::default()
+        }
+        .anomaly()
+    );
+
+    // 5. Repeated ICMP timeouts with low slack (<= 80 ms) trigger, while single timeout or high slack does not.
+    assert!(
+        !Window {
+            rtt_timeouts: 1,
+            resend_min_slack_ms: Some(40),
+            ..Window::default()
+        }
+        .anomaly()
+    );
+    assert!(
+        !Window {
+            rtt_timeouts: 2,
+            resend_min_slack_ms: Some(150),
+            ..Window::default()
+        }
+        .anomaly()
+    );
+    assert!(
+        Window {
+            rtt_timeouts: 2,
+            resend_min_slack_ms: Some(65),
+            ..Window::default()
+        }
+        .anomaly()
+    );
+    assert!(
+        Window {
+            nonzero_capture_packets: 500,
+            buffer_saturated: true,
+            rtt_timeouts: 3,
+            ..Window::default()
+        }
+        .anomaly()
+    );
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn cooldown_retains_worst_window_primary_unsent_bypasses_cooldown_and_counters_reconcile()
+-> Result<()> {
+    let root = std::env::temp_dir().join(format!("homepod-diag-cooldown-{}", Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let start = Instant::now();
+    let run = Uuid::new_v4();
+    let trace = Trace {
+        sender: None,
+        run,
+        attempt: 1,
+        mode: Some(Mode::Auto),
+    };
+    let mut collector = Collector::new(root.clone(), FILE_LIMIT);
+    let t0 = 1_700_000_000_000_u64;
+
+    // Initial trigger at t=0 starts the 30 s post-context and 120 s cooldown.
+    let w0 = Window {
+        start_ms: t0,
+        duration_ms: 5_000,
+        primary_attempted: 625,
+        sent_packets: 625,
+        resend_requested_packets: 10,
+        resend_sent: 10,
+        ..Window::default()
+    };
+    collector.record(
+        start,
+        trace.at(
+            t0 + 5_000,
+            Detail::Window {
+                window: Box::new(w0),
+            },
+        ),
+        0,
+    )?;
+
+    // Mild anomaly during cooldown at t=45 s (past 30 s post-context, inside 120 s cooldown).
+    let w_mild = Window {
+        start_ms: t0 + 45_000,
+        duration_ms: 5_000,
+        primary_attempted: 625,
+        sent_packets: 625,
+        submit_max_us: 52_000,
+        padding_packets: 2,
+        idle_padding_packets: 3,
+        capture_trims: 1,
+        capture_discontinuities: 1,
+        capture_stale_clears: 1,
+        capture_fades: 1,
+        ..Window::default()
+    };
+    collector.record(
+        start + Duration::from_secs(45),
+        trace.at(
+            t0 + 50_000,
+            Detail::Window {
+                window: Box::new(w_mild),
+            },
+        ),
+        0,
+    )?;
+
+    // Much worse anomaly during cooldown at t=60 s (e.g., 170 resend burst with stale unique vs retries + delayed primary).
+    let w_worst = Window {
+        start_ms: t0 + 60_000,
+        duration_ms: 5_000,
+        primary_attempted: 625,
+        sent_packets: 625,
+        primary_delayed: 15,
+        resend_requested_packets: 170,
+        resend_sent: 165,
+        resend_udp_unsent: 5,
+        resend_stale: 20,
+        resend_stale_unique: 14,
+        resend_stale_retries: 6,
+        resend_min_slack_ms: Some(-420),
+        schedule_max_us: 12_000,
+        submit_max_us: 14_000,
+        post_send_max_us: 15_000,
+        ..Window::default()
+    };
+    collector.record(
+        start + Duration::from_secs(60),
+        trace.at(
+            t0 + 65_000,
+            Detail::Window {
+                window: Box::new(w_worst),
+            },
+        ),
+        0,
+    )?;
+
+    // At t=75 s (STILL inside 120 s cooldown!), a primary UDP unsent failure MUST bypass cooldown and save immediately!
+    let w_unsent = Window {
+        start_ms: t0 + 75_000,
+        duration_ms: 5_000,
+        primary_attempted: 625,
+        sent_packets: 444,
+        primary_delayed: 10,
+        udp_unsent_packets: 181,
+        primary_unsent_would_block: 180,
+        primary_unsent_interrupted: 1,
+        primary_unsent_other: 0,
+        primary_expired: 181,
+        ..Window::default()
+    };
+    assert!(w_unsent.bypasses_cooldown());
+    collector.record(
+        start + Duration::from_secs(75),
+        trace.at(
+            t0 + 80_000,
+            Detail::Window {
+                window: Box::new(w_unsent),
+            },
+        ),
+        0,
+    )?;
+
+    let (records_now, _) = read_records(&root)?;
+    // Verify primary UDP unsent saved immediately during cooldown with automatic_trigger == true.
+    assert!(records_now.iter().any(|r| matches!(
+        &r.detail,
+        Detail::Window { window } if window.start_ms == t0 + 75_000 && window.udp_unsent_packets == 181 && r.automatic_trigger
+    )));
+
+    // Verify cooldown_anomalies summary was flushed with original time bounds, worst window, and exact counters!
+    let cooldown = records_now
+        .iter()
+        .find_map(|r| match &r.detail {
+            Detail::Summary { summary } if summary.reason == "cooldown_anomalies" => Some(summary),
+            _ => None,
+        })
+        .context("cooldown_anomalies summary missing")?;
+    assert_eq!(cooldown.windows, 2);
+    assert_eq!(cooldown.suppressed_anomalies, 2);
+    assert_eq!(cooldown.first_start_ms, Some(t0 + 45_000));
+    assert_eq!(cooldown.last_end_ms, Some(t0 + 65_000));
+    assert_eq!(cooldown.primary_attempted, 1_250);
+    assert_eq!(cooldown.sent_packets, 1_250);
+    assert_eq!(cooldown.primary_delayed, 15);
+    assert_eq!(cooldown.resend_requested_packets, 170);
+    assert_eq!(cooldown.resend_sent, 165);
+    assert_eq!(cooldown.resend_udp_unsent, 5);
+    assert_eq!(cooldown.resend_stale, 20);
+    assert_eq!(cooldown.resend_stale_unique, 14);
+    assert_eq!(cooldown.resend_stale_retries, 6);
+    assert_eq!(
+        cooldown.resend_stale,
+        cooldown.resend_stale_unique + cooldown.resend_stale_retries
+    );
+    assert_eq!(cooldown.padding_packets, 2);
+    assert_eq!(cooldown.idle_padding_packets, 3);
+    assert_eq!(cooldown.capture_trims, 1);
+    assert_eq!(cooldown.capture_discontinuities, 1);
+    assert_eq!(cooldown.capture_stale_clears, 1);
+    assert_eq!(cooldown.capture_fades, 1);
+    let worst = cooldown
+        .worst_window
+        .as_ref()
+        .context("cooldown summary must retain worst anomaly window")?;
+    assert_eq!(
+        worst.start_ms,
+        t0 + 60_000,
+        "worst window must be the 170-resend/delayed window, not the mild 52ms submit window"
+    );
+    assert_eq!(worst.resend_stale_unique, 14);
+    assert_eq!(worst.primary_delayed, 15);
+
+    // Flush session summary and verify exact end-to-end counter reconciliation across all 4 windows.
+    collector.flush(run, 0)?;
+    let (all_records, _) = read_records(&root)?;
+    let session = all_records
+        .iter()
+        .find_map(|r| match &r.detail {
+            Detail::Summary { summary } if summary.reason == "session_summary" => Some(summary),
+            _ => None,
+        })
+        .context("session_summary missing")?;
+    assert_eq!(session.windows, 4);
+    assert_eq!(session.first_start_ms, Some(t0));
+    assert_eq!(session.last_end_ms, Some(t0 + 80_000));
+    assert_eq!(session.primary_attempted, 2_500);
+    assert_eq!(session.sent_packets, 2_319);
+    assert_eq!(session.udp_unsent_packets, 181);
+    assert_eq!(
+        session.primary_attempted,
+        session.sent_packets + session.udp_unsent_packets
+    );
+    assert_eq!(
+        session.udp_unsent_packets,
+        session.primary_unsent_would_block
+            + session.primary_unsent_interrupted
+            + session.primary_unsent_other
+    );
+    assert_eq!(session.primary_expired, 181);
+    assert_eq!(session.primary_delayed, 25);
+
+    // Verify human-readable report surfaces original time bounds, worst window, and error breakdown.
+    let report = summarize(
+        &root,
+        Selection::Range {
+            from_ms: t0,
+            to_ms: t0 + 100_000,
+        },
+    )?;
+    assert!(report.contains("最差窗口"));
+    assert!(report.contains("WouldBlock 180"));
+    assert!(report.contains("Interrupted 1"));
+    assert!(report.contains("裁剪 1"));
+    assert!(report.contains("淡入 1"));
+
+    fs::remove_dir_all(root)?;
+    Ok(())
+}

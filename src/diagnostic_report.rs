@@ -125,14 +125,26 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
     let mut window_count = 0;
     let mut skipped = 0;
     let mut late = 0;
+    let mut primary_attempted = 0;
+    let mut primary_delayed = 0;
     let mut udp_unsent = 0;
+    let mut unsent_would_block = 0;
+    let mut unsent_interrupted = 0;
+    let mut unsent_other = 0;
+    let mut primary_expired = 0;
     let mut padding = 0;
     let mut idle_padding = 0;
     let mut silent = 0;
+    let mut trims = 0;
+    let mut discontinuities = 0;
+    let mut stale_clears = 0;
+    let mut fades = 0;
     let mut resend = 0;
     let mut unavailable = 0;
     let mut reply_unsent = 0;
     let mut resend_stale = 0;
+    let mut resend_stale_unique = 0;
+    let mut resend_stale_retries = 0;
     let mut resend_duplicates = 0;
     let mut reanchors = 0;
     let mut max_lost = 0;
@@ -146,6 +158,11 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
         };
         let in_window_range = match &record.detail {
             Detail::Window { window } => window.start_ms <= to && at >= from,
+            Detail::Summary { summary } => {
+                let start = summary.first_start_ms.unwrap_or(at);
+                let end = summary.last_end_ms.unwrap_or(at).max(at);
+                start <= to && end >= from
+            }
             _ => (from..=to).contains(&at),
         };
         if in_window_range {
@@ -165,14 +182,26 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
                 coverage.push((window.start_ms.max(from), at.min(to)));
                 skipped += window.skipped_packets;
                 late += window.late_packets;
+                primary_attempted += window.primary_attempted;
+                primary_delayed += window.primary_delayed;
                 udp_unsent += window.udp_unsent_packets;
+                unsent_would_block += window.primary_unsent_would_block;
+                unsent_interrupted += window.primary_unsent_interrupted;
+                unsent_other += window.primary_unsent_other;
+                primary_expired += window.primary_expired;
                 padding += window.padding_packets;
                 idle_padding += window.idle_padding_packets;
                 silent += window.silent_capture_packets;
+                trims += window.capture_trims;
+                discontinuities += window.capture_discontinuities;
+                stale_clears += window.capture_stale_clears;
+                fades += window.capture_fades;
                 resend += window.resend_requested_packets;
                 unavailable += window.resend_unavailable;
                 reply_unsent += window.resend_udp_unsent;
                 resend_stale += window.resend_stale;
+                resend_stale_unique += window.resend_stale_unique;
+                resend_stale_retries += window.resend_stale_retries;
                 resend_duplicates += window.resend_duplicates;
                 reanchors += window.reanchor_count;
                 window_count += 1;
@@ -208,10 +237,10 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
                     concat!(
                         "{} +{:.2}s · 会话 {} / {} (v{}){}\n",
                         "  缓冲实际/目标 {}/{} ms{}（收敛约 {} ms）· ICMP RTT {}\n",
-                        "  调度/提交/发送后最大迟到 {:.2}/{:.2}/{:.2} ms（锁 {:.2} / UDP {:.2} / 日志 {:.2} ms）· ≥8 ms {} 包（首 {}）· 跳过 {} · 重锚 {} · UDP 本机接受/未提交 {}/{}\n",
-                        "  采集 {} 帧 · 队列 {} · 丢弃 {} 帧 · WASAPI 不连续 {} 次 · 等待错误 {} · 清残余 {}\n",
+                        "  调度/提交/发送后最大迟到 {:.2}/{:.2}/{:.2} ms（锁 {:.2} / UDP {:.2} / 日志 {:.2} ms）· ≥8 ms {} 包（首 {}）· 跳过 {} · 重锚 {} · 主包尝试/成功/延迟/未提交 {}/{}/{}/{}（wb {} / intr {} / err {} / exp {}）\n",
+                        "  采集 {} 帧 · 队列 {} · 丢弃 {} 帧 · 裁剪 {} · WASAPI 不连续 {} 次 · 等待错误 {} · 清残余 {} · 淡入 {}\n",
                         "  启动补零 {} · 后续补零 {}（首 {}）· 空闲补零 {} · 采集量化全零/非零 {}/{} 包\n",
-                        "  补发 {} 次、请求 {} 包（首 {}）· 已提交 {} · 缓存无包 {}（淘汰 {} / 未来 {}）· 重复 {} · 过期 {} · 延迟 {} · 截断 {} · 最大包龄 {:.1} ms · 最小余量 {} · 本机未提交 {}\n"
+                        "  补发 {} 次、请求 {} 包（首 {}）· 已提交 {} · 缓存无包 {}（淘汰 {} / 未来 {}）· 重复 {} · 过期 {}（唯一 {} / 重试 {}）· 延迟 {} · 截断 {} · 最大包龄 {:.1} ms · 最小余量 {} · 本机未提交 {}\n"
                     ),
                     iso(window.start_ms),
                     window.duration_ms as f64 / 1_000.0,
@@ -234,14 +263,22 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
                     first(window.first_late_ms),
                     window.skipped_packets,
                     window.reanchor_count,
+                    window.primary_attempted,
                     window.sent_packets,
+                    window.primary_delayed,
                     window.udp_unsent_packets,
+                    window.primary_unsent_would_block,
+                    window.primary_unsent_interrupted,
+                    window.primary_unsent_other,
+                    window.primary_expired,
                     window.capture_frames,
                     queue,
                     window.queue_dropped_frames,
+                    window.capture_trims,
                     window.capture_discontinuities,
                     window.capture_wait_errors,
                     window.capture_stale_clears,
+                    window.capture_fades,
                     window.startup_padding_packets,
                     window.padding_packets,
                     first(window.first_padding_ms),
@@ -257,6 +294,8 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
                     window.resend_future,
                     window.resend_duplicates,
                     window.resend_stale,
+                    window.resend_stale_unique,
+                    window.resend_stale_retries,
                     window.resend_deferred,
                     window.resend_clipped,
                     ms(window.resend_max_age_us),
@@ -276,23 +315,65 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
                     record.product_version.as_deref().unwrap_or("unknown"),
                 )
             }
-            Detail::Summary { summary } if (from..=to).contains(&at) => format!(
-                "{} · 摘要({}) · 会话 {} (v{}) · 窗口 {} · 冷却期抑制异常 {} · 迟到 {} · 跳过 {} · 重锚 {} · 补发请求 {}（无包 {} / 过期 {}）· 最大调度/提交 {:.2}/{:.2} ms",
-                iso(at),
-                summary.reason,
-                attempt(record),
-                record.product_version.as_deref().unwrap_or("unknown"),
-                summary.windows,
-                summary.suppressed_anomalies,
-                summary.late_packets,
-                summary.skipped_packets,
-                summary.reanchor_count,
-                summary.resend_requested_packets,
-                summary.resend_unavailable,
-                summary.resend_stale,
-                ms(summary.schedule_max_us),
-                ms(summary.submit_max_us),
-            ),
+            Detail::Summary { summary } if in_window_range => {
+                let bounds = match (summary.first_start_ms, summary.last_end_ms) {
+                    (Some(s), Some(e)) => format!(" [{}..{}]", iso(s), iso(e)),
+                    _ => String::new(),
+                };
+                let worst = summary.worst_window.as_ref().map_or_else(String::new, |w| {
+                    format!(
+                        " · 最差窗口 {} (unsent={}, delayed={}, skips={}, reanchor={}, stale_u/r={}/{}, pad={}, disc={}, trims={})",
+                        iso(w.start_ms),
+                        w.udp_unsent_packets,
+                        w.primary_delayed,
+                        w.skipped_packets,
+                        w.reanchor_count,
+                        w.resend_stale_unique,
+                        w.resend_stale_retries,
+                        w.padding_packets,
+                        w.capture_discontinuities,
+                        w.capture_trims,
+                    )
+                });
+                format!(
+                    "{} · 摘要({}){} · 会话 {} (v{}) · 窗口 {} · 冷却期抑制异常 {} · 主包尝试/成功/延迟/未提交 {}/{}/{}/{}（wb {} / intr {} / err {} / exp {}）· 迟到 {} · 跳过 {} · 重锚 {} · 补发请求 {}（已发 {} / 无包 {} / 过期 {}[唯 {}/重 {}] / 发送失败 {}）· 补零/空闲 {}/{} · 裁剪 {} · 不连续 {} · 清残余 {} · 淡入 {} · 最大调度/提交/发送后 {:.2}/{:.2}/{:.2} ms{}",
+                    iso(at),
+                    summary.reason,
+                    bounds,
+                    attempt(record),
+                    record.product_version.as_deref().unwrap_or("unknown"),
+                    summary.windows,
+                    summary.suppressed_anomalies,
+                    summary.primary_attempted,
+                    summary.sent_packets,
+                    summary.primary_delayed,
+                    summary.udp_unsent_packets,
+                    summary.primary_unsent_would_block,
+                    summary.primary_unsent_interrupted,
+                    summary.primary_unsent_other,
+                    summary.primary_expired,
+                    summary.late_packets,
+                    summary.skipped_packets,
+                    summary.reanchor_count,
+                    summary.resend_requested_packets,
+                    summary.resend_sent,
+                    summary.resend_unavailable,
+                    summary.resend_stale,
+                    summary.resend_stale_unique,
+                    summary.resend_stale_retries,
+                    summary.resend_udp_unsent,
+                    summary.padding_packets,
+                    summary.idle_padding_packets,
+                    summary.capture_trims,
+                    summary.capture_discontinuities,
+                    summary.capture_stale_clears,
+                    summary.capture_fades,
+                    ms(summary.schedule_max_us),
+                    ms(summary.submit_max_us),
+                    ms(summary.post_send_max_us),
+                    worst,
+                )
+            }
             Detail::Mark if (from..=to).contains(&at) => format!(
                 "{} · 用户断音标记 · 运行 {} (v{})",
                 iso(at),
@@ -331,9 +412,9 @@ pub fn summarize(root: &Path, selection: Selection) -> Result<String> {
         output,
         "涉及运行/版本：{runs_label}\n\
          保存了 {window_count} 个有交集的窗口，覆盖 {:.1}/{:.1} 秒（{coverage_pct:.1}%）。\n\
-         调度迟到 ≥8 ms {late} 包，跳过 {skipped} 包，重锚 {reanchors} 次，UDP 本机未提交 {udp_unsent} 包。\n\
-         采集后续补零 {padding} 包，空闲补零 {idle_padding} 包，实际采集量化全零 {silent} 包。\n\
-         补发请求 {resend} 包，重复 {resend_duplicates}，过期 {resend_stale}，缓存无包 {unavailable}，本机未提交 {reply_unsent}。\n\
+         调度迟到 ≥8 ms {late} 包，跳过 {skipped} 包，重锚 {reanchors} 次，主包尝试 {primary_attempted}，延迟重试成功 {primary_delayed}，UDP 本机未提交 {udp_unsent} 包（WouldBlock {unsent_would_block} / Interrupted {unsent_interrupted} / 其他 {unsent_other} / 过期 {primary_expired}）。\n\
+         采集后续补零 {padding} 包，空闲补零 {idle_padding} 包，实际采集量化全零 {silent} 包，裁剪 {trims}，不连续 {discontinuities}，清残余 {stale_clears}，淡入 {fades}。\n\
+         补发请求 {resend} 包，重复 {resend_duplicates}，过期 {resend_stale}（唯一 {resend_stale_unique} / 重试 {resend_stale_retries}），缓存无包 {unavailable}，本机未提交 {reply_unsent}。\n\
          计数来自完整窗口，可能包含边界外最多一个窗口的数据。",
         covered as f64 / 1_000.0,
         span_ms as f64 / 1_000.0,
