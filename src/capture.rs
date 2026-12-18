@@ -21,7 +21,7 @@ pub const RATE: u32 = 44_100;
 pub const FRAMES: usize = 352;
 pub const PCM_BYTES: usize = FRAMES * 4;
 const FRAME_BYTES: usize = 8;
-const TARGET: usize = 1_056;
+pub const TARGET: usize = 1_056;
 const HARD_TRIM: usize = (RATE as usize * 250) / 1_000;
 const MAX: usize = (RATE as usize * 300) / 1_000;
 pub const GROW_FLOOR: usize = FRAMES + FRAMES / 2;
@@ -115,10 +115,12 @@ pub struct CaptureCounters {
     pub captured: u64,
     pub nonzero: u64,
     pub dropped: u64,
+    pub trims: u64,
     pub discontinuities: u64,
     pub silent_packets: u64,
     pub wait_errors: u64,
     pub stale_clears: u64,
+    pub fades: u64,
 }
 
 #[derive(Default)]
@@ -127,11 +129,13 @@ struct Buffer {
     captured: u64,
     nonzero: u64,
     dropped: u64,
+    trims: u64,
     discontinuities: u64,
     silent_packets: u64,
     wait_timeouts: u64,
     wait_errors: u64,
     stale_clears: u64,
+    fades: u64,
     idle: bool,
     last_packet_at: Option<Instant>,
     last_device_pos: Option<u64>,
@@ -197,8 +201,15 @@ impl Default for Framer {
 }
 
 enum DequeueOutcome {
-    Padded { available: usize, idle: bool },
-    Ready { available: usize, take: usize },
+    Padded {
+        available: usize,
+        idle: bool,
+    },
+    Ready {
+        available: usize,
+        take: usize,
+        fade_started: bool,
+    },
 }
 
 impl Framer {
@@ -248,6 +259,9 @@ impl Framer {
             if excess > 0 {
                 buffer.samples.drain(..excess);
                 buffer.dropped += excess as u64;
+                if self.ever_primed {
+                    buffer.trims += 1;
+                }
             }
             self.average = TARGET as f32;
             self.primed = true;
@@ -262,6 +276,7 @@ impl Framer {
             let excess = available - TARGET;
             buffer.samples.drain(..excess);
             buffer.dropped += excess as u64;
+            buffer.trims += 1;
             self.average = TARGET as f32;
         }
         self.average += (buffer.samples.len() as f32 - self.average) * 0.01;
@@ -277,7 +292,15 @@ impl Framer {
             .clamp(2, current_len as isize) as usize;
         self.scratch.clear();
         self.scratch.extend(buffer.samples.drain(..take));
-        DequeueOutcome::Ready { available, take }
+        let fade_started = self.fade_in_remaining == FADE_IN_FRAMES;
+        if fade_started {
+            buffer.fades += 1;
+        }
+        DequeueOutcome::Ready {
+            available,
+            take,
+            fade_started,
+        }
     }
 
     fn render_unlocked(&mut self, output: &mut [u8; PCM_BYTES], take: usize) {
@@ -328,15 +351,21 @@ impl Framer {
                     available,
                     padded: true,
                     idle,
+                    fade_started: false,
                     lock_us: 0,
                 }
             }
-            DequeueOutcome::Ready { available, take } => {
+            DequeueOutcome::Ready {
+                available,
+                take,
+                fade_started,
+            } => {
                 self.render_unlocked(output, take);
                 FrameRead {
                     available,
                     padded: false,
                     idle: false,
+                    fade_started,
                     lock_us: 0,
                 }
             }
@@ -361,6 +390,7 @@ pub struct FrameRead {
     pub available: usize,
     pub padded: bool,
     pub idle: bool,
+    pub fade_started: bool,
     pub lock_us: u32,
 }
 
@@ -392,6 +422,9 @@ impl Capture {
             input.samples.drain(..discarded.min(available));
             input.samples.resize(combined.min(MAX), sample);
             input.dropped += discarded as u64;
+            if discarded > 0 {
+                input.trims += 1;
+            }
             avail_out.store(input.samples.len(), Ordering::Relaxed);
         };
         (
@@ -501,7 +534,7 @@ impl Capture {
             .store(buffer.samples.len(), Ordering::Relaxed);
     }
 
-    pub fn reprime_after_gap(&self, framer: &mut Framer) {
+    pub fn reprime_after_gap(&self, framer: &mut Framer) -> usize {
         let mut buffer = self
             .buffer
             .lock()
@@ -520,12 +553,14 @@ impl Capture {
             if excess > 0 {
                 buffer.samples.drain(..excess);
                 buffer.dropped += excess as u64;
+                buffer.trims += 1;
             }
         }
-        self.available
-            .store(buffer.samples.len(), Ordering::Relaxed);
+        let available = buffer.samples.len();
+        self.available.store(available, Ordering::Relaxed);
         drop(buffer);
         framer.reset_for_reprime();
+        available
     }
 
     pub fn read(
@@ -554,15 +589,21 @@ impl Capture {
                     available,
                     padded: true,
                     idle,
+                    fade_started: false,
                     lock_us,
                 })
             }
-            DequeueOutcome::Ready { available, take } => {
+            DequeueOutcome::Ready {
+                available,
+                take,
+                fade_started,
+            } => {
                 framer.render_unlocked(output, take);
                 Ok(FrameRead {
                     available,
                     padded: false,
                     idle: false,
+                    fade_started,
                     lock_us,
                 })
             }
@@ -588,10 +629,12 @@ impl Capture {
             captured: buffer.captured,
             nonzero: buffer.nonzero,
             dropped: buffer.dropped,
+            trims: buffer.trims,
             discontinuities: buffer.discontinuities,
             silent_packets: buffer.silent_packets,
             wait_errors: buffer.wait_errors,
             stale_clears: buffer.stale_clears,
+            fades: buffer.fades,
         }
     }
 }
@@ -715,10 +758,14 @@ fn capture_loop(
                 let to_drop = overflow.min(queue.samples.len());
                 queue.samples.drain(..to_drop);
                 queue.dropped += to_drop as u64;
+                queue.trims += 1;
             }
             let keep_start = decoded.len().saturating_sub(MAX);
             if keep_start > 0 {
                 queue.dropped += keep_start as u64;
+                if overflow == 0 {
+                    queue.trims += 1;
+                }
             }
             queue.samples.extend(&decoded[keep_start..]);
             available.store(queue.samples.len(), Ordering::Relaxed);
@@ -970,6 +1017,41 @@ mod tests {
         assert!(!read.padded);
         assert!(read.lock_us < 5_000);
         assert!(output.iter().any(|&b| b != 0));
+        Ok(())
+    }
+
+    #[test]
+    fn reprime_after_gap_tracks_trims_stale_clears_and_exact_fade_counts() -> Result<()> {
+        let (capture, feed) = Capture::synthetic_samples([0.5, -0.5]);
+        let mut framer = Framer::default();
+        let mut output = [0; PCM_BYTES];
+
+        // Prime steady state cleanly.
+        feed(TARGET);
+        let first = capture.read(&mut framer, &mut output, 0)?;
+        assert!(!first.padded);
+        assert!(!first.fade_started);
+        assert_eq!(capture.detailed_counters().fades, 0);
+        assert_eq!(capture.detailed_counters().trims, 0);
+
+        // Full queue (> TARGET) during a gap: reprime trims excess to TARGET, counts 1 trim,
+        // returns TARGET, and triggers exactly 1 fade-in on resume.
+        feed(TARGET * 3);
+        let post_avail = capture.reprime_after_gap(&mut framer);
+        assert_eq!(post_avail, TARGET);
+        assert_eq!(capture.detailed_counters().trims, 1);
+
+        let resumed = capture.read(&mut framer, &mut output, 0)?;
+        assert!(!resumed.padded);
+        assert!(resumed.fade_started);
+        assert_eq!(capture.detailed_counters().fades, 1);
+
+        // Next steady packet does NOT re-trigger fade.
+        feed(FRAMES);
+        let steady = capture.read(&mut framer, &mut output, 0)?;
+        assert!(!steady.padded);
+        assert!(!steady.fade_started);
+        assert_eq!(capture.detailed_counters().fades, 1);
         Ok(())
     }
 }
