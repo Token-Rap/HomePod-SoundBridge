@@ -365,7 +365,33 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
             ensure!(ctl(&["devices"])?["devices"][0]["id"] == "test");
             ensure!(ctl(&["connect", "test"])?["accepted"] == true);
             ensure!(ctl(&["status"])?["connection"]["phase"] == "streaming");
+            ensure!(ctl(&["status"])?["stream_mode"] == "realtime");
+            ensure!(ctl(&["status"])?["connection"]["stream_mode"] == "realtime");
             ensure!(ctl(&["status"])?["connection"]["buffer_mode"] == "auto");
+            ensure!(ctl(&["mode", "buffered"])?["stream_mode"] == "buffered");
+            wait_for("CLI mode buffered reflected in native window", || {
+                has_text(window, "TCP 2s 缓冲模式")
+                    && has_text(window, "下次连接使用稳连模式 (2s 缓冲 · TCP)")
+            })?;
+            ensure!(ctl(&["status"])?["stream_mode"] == "buffered");
+            ensure!(ctl(&["status"])?["connection"]["stream_mode"] == "realtime");
+            click(window, w!("低延迟模式 (实时)"))?;
+            wait_for(
+                "window button switches stream mode back to realtime",
+                || {
+                    ctl(&["status"]).is_ok_and(|data| data["stream_mode"] == "realtime")
+                        && has_text(window, "手动范围 15–400 ms")
+                },
+            )?;
+            click(window, w!("稳连模式 (2s 缓冲)"))?;
+            wait_for("window button switches stream mode to buffered", || {
+                ctl(&["status"]).is_ok_and(|data| data["stream_mode"] == "buffered")
+                    && has_text(window, "TCP 2s 缓冲模式")
+            })?;
+            ensure!(ctl(&["mode", "realtime"])?["stream_mode"] == "realtime");
+            wait_for("CLI mode realtime restored before buffer checks", || {
+                has_text(window, "手动范围 15–400 ms")
+            })?;
             ensure!(ctl(&["auto-connect", "off"])?["auto_connect"] == false);
             ensure!(ctl(&["auto-connect", "on"])?["auto_connect"] == true);
             ensure!(ctl(&["reconnect", "off"])?["reconnect"] == false);
@@ -956,27 +982,44 @@ fn english_locale_labels_have_no_cjk_characters() {
     assert_eq!(UiLocale::parse(""), UiLocale::Zh);
 
     let auto_cfg = Config {
+        stream_mode: StreamMode::Realtime,
         buffer_mode: BufferMode::Auto,
         buffer_ms: 80,
         ..Config::default()
     };
     let manual_cfg = Config {
+        stream_mode: StreamMode::Realtime,
         buffer_mode: BufferMode::Manual,
+        buffer_ms: 80,
+        ..Config::default()
+    };
+    let buffered_cfg = Config {
+        stream_mode: StreamMode::Buffered,
+        buffer_mode: BufferMode::Auto,
         buffer_ms: 80,
         ..Config::default()
     };
     let states = [
         Connection::Disconnected,
-        Connection::Connecting(BufferMode::Auto, 60),
-        Connection::Connecting(BufferMode::Manual, 80),
+        Connection::Connecting(StreamMode::Realtime, BufferMode::Auto, 60),
+        Connection::Connecting(StreamMode::Realtime, BufferMode::Manual, 80),
+        Connection::Connecting(StreamMode::Buffered, BufferMode::Auto, 60),
         Connection::Connected {
+            stream_mode: StreamMode::Realtime,
             mode: BufferMode::Auto,
             buffer_ms: 60,
             name: "Living Room HomePod".into(),
         },
         Connection::Connected {
+            stream_mode: StreamMode::Realtime,
             mode: BufferMode::Manual,
             buffer_ms: 90,
+            name: "Living Room HomePod".into(),
+        },
+        Connection::Connected {
+            stream_mode: StreamMode::Buffered,
+            mode: BufferMode::Auto,
+            buffer_ms: state::BUFFERED_TARGET_MS,
             name: "Living Room HomePod".into(),
         },
         Connection::Retry("Connection lost, retrying in 2 s".into()),
@@ -991,6 +1034,9 @@ fn english_locale_labels_have_no_cjk_characters() {
         ));
         assert!(!contains_cjk(
             &state.buffer_summary(&manual_cfg, UiLocale::En)
+        ));
+        assert!(!contains_cjk(
+            &state.buffer_summary(&buffered_cfg, UiLocale::En)
         ));
     }
     for model in [
@@ -1182,5 +1228,60 @@ fn update_check_error_never_leaves_tracker_stuck_in_checking() -> Result<()> {
     assert!(!tracker.is_checking());
     assert_eq!(tracker.snapshot()["status"], "error");
     assert!(tracker.begin_check(true, now + Duration::from_secs(1)));
+    Ok(())
+}
+
+#[test]
+fn stream_mode_reducer_and_snapshot_cover_buffered_and_realtime() -> Result<()> {
+    let mut config = Config::default();
+    assert_eq!(config.stream_mode, StreamMode::Realtime);
+
+    // Failed persist must not mutate config.
+    assert!(
+        reduce_set_stream_mode(&mut config, StreamMode::Buffered, |_| {
+            anyhow::bail!("read-only")
+        })
+        .is_err()
+    );
+    assert_eq!(config.stream_mode, StreamMode::Realtime);
+
+    // Switching to Buffered persists and returns true; repeating is idempotent (false).
+    assert!(reduce_set_stream_mode(
+        &mut config,
+        StreamMode::Buffered,
+        |_| Ok(())
+    )?);
+    assert_eq!(config.stream_mode, StreamMode::Buffered);
+    assert!(!reduce_set_stream_mode(
+        &mut config,
+        StreamMode::Buffered,
+        |_| Ok(())
+    )?);
+
+    let buffered_conn = Connection::Connected {
+        stream_mode: StreamMode::Buffered,
+        mode: BufferMode::Auto,
+        buffer_ms: state::BUFFERED_TARGET_MS,
+        name: "Living Room HomePod".into(),
+    };
+    let snap = buffered_conn.snapshot();
+    assert_eq!(snap["phase"], "streaming");
+    assert_eq!(snap["stream_mode"], "buffered");
+    assert!(snap["buffer_mode"].is_null());
+    assert_eq!(snap["effective_buffer_ms"], state::BUFFERED_TARGET_MS);
+    assert_eq!(buffered_conn.header_pill(UiLocale::En), "Buffered · 2s");
+    assert_eq!(buffered_conn.header_pill(UiLocale::Zh), "稳连缓冲 · 2s");
+
+    let realtime_conn = Connection::Connected {
+        stream_mode: StreamMode::Realtime,
+        mode: BufferMode::Manual,
+        buffer_ms: 80,
+        name: "Living Room HomePod".into(),
+    };
+    let rt_snap = realtime_conn.snapshot();
+    assert_eq!(rt_snap["phase"], "streaming");
+    assert_eq!(rt_snap["stream_mode"], "realtime");
+    assert_eq!(rt_snap["buffer_mode"], "manual");
+    assert_eq!(rt_snap["effective_buffer_ms"], 80);
     Ok(())
 }

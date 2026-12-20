@@ -26,7 +26,7 @@ use crate::diagnostics::{self, Mode, Phase, Trace, Window};
 use crate::discovery::Device;
 use crate::pairing::{self, Credentials};
 use crate::realtime::{RealtimeAudioGuard, TimerResolution};
-use crate::state::{BUFFER_MS, BufferMode, Config, DEFAULT_BUFFER_MS, Log};
+use crate::state::{BUFFER_MS, BufferMode, Config, DEFAULT_BUFFER_MS, Log, StreamMode};
 
 #[cfg(test)]
 #[path = "stream_mock.rs"]
@@ -42,7 +42,7 @@ const DEFAULT_RENDER_MS: u32 = 70;
 const DECLARED_FRAMES: u32 = RATE * DECLARED_MS / 1000;
 const QUIET_BUFFER_MS: u32 = 100;
 const QUIET_LEAD_FRAMES: u64 = RATE as u64;
-const QUIET_TONE_FRAMES: u64 = RATE as u64 * 3 / 2;
+pub(crate) const QUIET_TONE_FRAMES: u64 = RATE as u64 * 3 / 2;
 const QUIET_READY_TIMEOUT: Duration = Duration::from_millis(2_250);
 const QUIET_DRAIN: Duration = Duration::from_secs(1);
 const QUIET_PEAK: f32 = 0.031_622_78;
@@ -67,19 +67,19 @@ const REANCHOR_BASE_LEAD: Duration = Duration::from_millis(80);
 const REANCHOR_MAX_LEAD: Duration = Duration::from_millis(350);
 const MAX_CATCHUP_PACKETS_PER_TICK: usize = 4;
 const MIN_RENDER_SLACK_MARGIN_FRAMES: u64 = FRAMES as u64;
-const FEEDBACK: Duration = Duration::from_secs(2);
+pub(crate) const FEEDBACK: Duration = Duration::from_secs(2);
 const FEEDBACK_WARN_TIMEOUT: Duration = Duration::from_secs(3);
 const FEEDBACK_ABORT_TIMEOUT: Duration = Duration::from_secs(9);
-const FEEDBACK_SLICE: Duration = Duration::from_millis(200);
+pub(crate) const FEEDBACK_SLICE: Duration = Duration::from_millis(200);
 const TIMING_STALE_WARN: Duration = Duration::from_secs(30);
 const TIMING_CORROBORATE_STALE: Duration = Duration::from_secs(15);
-const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
-const FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
+pub(crate) const TEARDOWN_TIMEOUT: Duration = Duration::from_millis(1_500);
+pub(crate) const FLUSH_TIMEOUT: Duration = Duration::from_millis(1_500);
 const WORKER_JOIN_TIMEOUT: Duration = Duration::from_millis(1_000);
 const GROW_STEP_FRAMES: u64 = 4;
 const GROW_STEP_FAST_FRAMES: u64 = 6;
 const GROW_FAST_THRESHOLD_FRAMES: u64 = (RATE as u64 * 20) / 1_000;
-const PLIST: &[(&str, &str)] = &[("Content-Type", "application/x-apple-binary-plist")];
+pub(crate) const PLIST: &[(&str, &str)] = &[("Content-Type", "application/x-apple-binary-plist")];
 
 #[derive(Debug)]
 pub struct Busy;
@@ -134,33 +134,51 @@ pub fn receiver_volume_db(info: &Dictionary) -> Option<f64> {
         .filter(|db| db.is_finite())
 }
 
-fn dict<const N: usize>(values: [(&str, Value); N]) -> Dictionary {
+pub(crate) fn dict<const N: usize>(values: [(&str, Value); N]) -> Dictionary {
     values
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
         .collect()
 }
 
-fn plist_reply(message: Message) -> Result<Dictionary> {
+pub(crate) fn plist_reply(message: Message) -> Result<Dictionary> {
     Value::from_reader(Cursor::new(message.body))
         .context("decode receiver plist")?
         .into_dictionary()
         .context("receiver plist is not a dictionary")
 }
 
-fn plist_body(dictionary: Dictionary) -> Result<Vec<u8>> {
+pub(crate) fn plist_body(dictionary: Dictionary) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     Value::Dictionary(dictionary).to_writer_binary(&mut bytes)?;
     Ok(bytes)
 }
 
-fn port(dictionary: &Dictionary, name: &str) -> Result<u16> {
+pub(crate) fn plist_value_body(value: Value) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    value.to_writer_binary(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub(crate) fn port(dictionary: &Dictionary, name: &str) -> Result<u16> {
     dictionary
         .get(name)
         .and_then(Value::as_unsigned_integer)
         .and_then(|v| u16::try_from(v).ok())
         .filter(|v| *v != 0)
         .with_context(|| format!("invalid receiver {name}"))
+}
+
+pub(crate) fn sender_mac(config: &Config) -> String {
+    config.sender_id.as_bytes()[..6]
+        .iter()
+        .enumerate()
+        .map(|(index, byte)| {
+            let byte = if index == 0 { (byte & 0xfc) | 2 } else { *byte };
+            format!("{byte:02X}")
+        })
+        .collect::<Vec<_>>()
+        .join(":")
 }
 
 #[derive(Clone, Copy)]
@@ -187,14 +205,14 @@ impl Clock {
     }
 }
 
-struct Worker {
+pub(crate) struct Worker {
     stop: Arc<AtomicBool>,
     errors: mpsc::Receiver<String>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl Worker {
-    fn start(
+    pub(crate) fn start(
         name: &str,
         run: impl FnOnce(&AtomicBool) -> Result<()> + Send + 'static,
     ) -> Result<Self> {
@@ -215,7 +233,7 @@ impl Worker {
         })
     }
 
-    fn check(&self, name: &str) -> Result<()> {
+    pub(crate) fn check(&self, name: &str) -> Result<()> {
         match self.errors.try_recv() {
             Ok(message) => bail!("{name}: {message}"),
             Err(mpsc::TryRecvError::Disconnected) => bail!("{name} thread exited"),
@@ -223,14 +241,18 @@ impl Worker {
         }
     }
 
-    fn request_stop(&self) {
-        self.stop.store(true, Ordering::Relaxed);
+    pub(crate) fn unpark(&self) {
         if let Some(handle) = &self.handle {
             handle.thread().unpark();
         }
     }
 
-    fn join_bounded(&mut self, timeout: Duration) -> bool {
+    pub(crate) fn request_stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.unpark();
+    }
+
+    pub(crate) fn join_bounded(&mut self, timeout: Duration) -> bool {
         self.request_stop();
         let Some(handle) = self.handle.take() else {
             return true;
@@ -352,15 +374,15 @@ fn start_timing(
     Ok((port, worker))
 }
 
-struct ControlSession {
-    channel: Channel,
-    session: Option<String>,
-    log: Log,
-    desynced: bool,
+pub(crate) struct ControlSession {
+    pub(crate) channel: Channel,
+    pub(crate) session: Option<String>,
+    pub(crate) log: Log,
+    pub(crate) desynced: bool,
 }
 
 impl ControlSession {
-    fn mark_desynced(&mut self) {
+    pub(crate) fn mark_desynced(&mut self) {
         self.desynced = true;
     }
 }
@@ -400,14 +422,14 @@ enum ControlCommand {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum FeedbackDecision {
+pub(crate) enum FeedbackDecision {
     KeepWaiting,
     WarnAndWait,
     AbortCorroborated,
     AbortTimedOut,
 }
 
-fn evaluate_feedback_wait(
+pub(crate) fn evaluate_feedback_wait(
     waited: Duration,
     already_warned: bool,
     timing_stale: bool,
@@ -421,6 +443,73 @@ fn evaluate_feedback_wait(
     } else {
         FeedbackDecision::KeepWaiting
     }
+}
+
+pub(crate) fn authenticate_channel(
+    device: &Device,
+    credentials: Option<&Credentials>,
+    source: Source,
+    log: &Log,
+    stop: &AtomicBool,
+) -> Result<(Channel, Zeroizing<Vec<u8>>, Dictionary)> {
+    let mut channel = Channel::connect(device.address)?;
+    let info = receiver_info(&mut channel)?;
+    require_idle(&info)?;
+    ensure!(!stop.load(Ordering::Relaxed), "connection cancelled");
+    let secret = if let Some(credentials) = credentials {
+        pairing::verify(&mut channel, credentials)
+    } else {
+        let status = info
+            .get("statusFlags")
+            .and_then(Value::as_unsigned_integer)
+            .unwrap_or(0);
+        if device.password
+            || (device.flags | status) & (PIN_REQUIRED | PASSWORD_REQUIRED) != 0
+            || device.access.as_deref() == Some("2")
+            || device.features & HAP_FEATURES == 0
+        {
+            return Err(Authorization.into());
+        }
+        pairing::transient(&mut channel)
+    }
+    .map_err(|error| {
+        if error.chain().any(|cause| cause.is::<std::io::Error>()) {
+            error
+        } else {
+            error.context(Authorization)
+        }
+    })?;
+    let write = derive(
+        secret.as_ref(),
+        "Control-Salt",
+        "Control-Write-Encryption-Key",
+    );
+    let read = derive(
+        secret.as_ref(),
+        "Control-Salt",
+        "Control-Read-Encryption-Key",
+    );
+    channel.secure(&write, &read);
+    // Recheck immediately before the first request that can reserve playback.
+    let secure_info = receiver_info(&mut channel)?;
+    require_idle(&secure_info)?;
+    ensure!(!stop.load(Ordering::Relaxed), "connection cancelled");
+    log.write("AirPlay authentication and encrypted idle status accepted");
+    if matches!(source, Source::QuietTone) {
+        if let Some(volume) = receiver_volume_db(&secure_info).or_else(|| receiver_volume_db(&info))
+        {
+            log.write(format!(
+                "AirPlay receiver initialVolume: {volume:.1} dB (read only)"
+            ));
+            ensure!(
+                volume > -144.0,
+                "receiver reports AirPlay mute; quiet tone was not sent"
+            );
+        } else {
+            log.write("AirPlay receiver did not report a usable initialVolume");
+        }
+    }
+    Ok((channel, secret, secure_info))
 }
 
 struct Receiver {
@@ -445,64 +534,8 @@ impl Receiver {
         log: &Log,
         stop: &AtomicBool,
     ) -> Result<Self> {
-        let mut channel = Channel::connect(device.address)?;
-        let info = receiver_info(&mut channel)?;
-        require_idle(&info)?;
-        ensure!(!stop.load(Ordering::Relaxed), "connection cancelled");
-        let secret = if let Some(credentials) = credentials {
-            pairing::verify(&mut channel, credentials)
-        } else {
-            let status = info
-                .get("statusFlags")
-                .and_then(Value::as_unsigned_integer)
-                .unwrap_or(0);
-            if device.password
-                || (device.flags | status) & (PIN_REQUIRED | PASSWORD_REQUIRED) != 0
-                || device.access.as_deref() == Some("2")
-                || device.features & HAP_FEATURES == 0
-            {
-                return Err(Authorization.into());
-            }
-            pairing::transient(&mut channel)
-        }
-        .map_err(|error| {
-            if error.chain().any(|cause| cause.is::<std::io::Error>()) {
-                error
-            } else {
-                error.context(Authorization)
-            }
-        })?;
-        let write = derive(
-            secret.as_ref(),
-            "Control-Salt",
-            "Control-Write-Encryption-Key",
-        );
-        let read = derive(
-            secret.as_ref(),
-            "Control-Salt",
-            "Control-Read-Encryption-Key",
-        );
-        channel.secure(&write, &read);
-        // Recheck immediately before the first request that can reserve playback.
-        let secure_info = receiver_info(&mut channel)?;
-        require_idle(&secure_info)?;
-        ensure!(!stop.load(Ordering::Relaxed), "connection cancelled");
-        log.write("AirPlay authentication and encrypted idle status accepted");
-        if matches!(source, Source::QuietTone) {
-            if let Some(volume) =
-                receiver_volume_db(&secure_info).or_else(|| receiver_volume_db(&info))
-            {
-                log.write(format!(
-                    "AirPlay receiver initialVolume: {volume:.1} dB (read only)"
-                ));
-                ensure!(
-                    volume > -144.0,
-                    "receiver reports AirPlay mute; quiet tone was not sent"
-                );
-            } else {
-                log.write("AirPlay receiver did not report a usable initialVolume");
-            }
-        }
+        let (channel, secret, _secure_info) =
+            authenticate_channel(device, credentials, source, log, stop)?;
 
         let local = channel.local_ip()?;
         let peer = device.address.ip();
@@ -518,15 +551,7 @@ impl Receiver {
         let (timing_port, timing) = start_timing(local, peer, clock, timing_health.clone())?;
         let control = UdpSocket::bind(SocketAddr::new(local, 0))?;
         control.set_nonblocking(true)?;
-        let mac = config.sender_id.as_bytes()[..6]
-            .iter()
-            .enumerate()
-            .map(|(index, byte)| {
-                let byte = if index == 0 { (byte & 0xfc) | 2 } else { *byte };
-                format!("{byte:02X}")
-            })
-            .collect::<Vec<_>>()
-            .join(":");
+        let mac = sender_mac(config);
         let base = plist_body(dict([
             ("deviceID", mac.clone().into()),
             ("macAddress", mac.into()),
@@ -1791,7 +1816,7 @@ fn classify_stall(
     }
 }
 
-fn duration_to_frames(duration: Duration) -> u64 {
+pub(crate) fn duration_to_frames(duration: Duration) -> u64 {
     (duration.as_nanos() * u128::from(RATE) / 1_000_000_000) as u64
 }
 
@@ -1883,7 +1908,7 @@ impl ReanchorGuard {
     }
 }
 
-fn frames_to_duration(frames: u64) -> Duration {
+pub(crate) fn frames_to_duration(frames: u64) -> Duration {
     Duration::from_nanos((u128::from(frames) * 1_000_000_000 / u128::from(RATE)) as u64)
 }
 
@@ -2032,10 +2057,11 @@ pub enum Source {
 
 impl Source {
     pub fn diagnostic_mode(self, config: &Config) -> Mode {
-        match (self, config.buffer_mode) {
-            (Self::QuietTone, _) => Mode::Tone,
-            (Self::Loopback, BufferMode::Auto) => Mode::Auto,
-            (Self::Loopback, BufferMode::Manual) => Mode::Manual,
+        match (self, config.stream_mode, config.buffer_mode) {
+            (Self::QuietTone, _, _) => Mode::Tone,
+            (Self::Loopback, StreamMode::Buffered, _) => Mode::Buffered,
+            (Self::Loopback, StreamMode::Realtime, BufferMode::Auto) => Mode::Auto,
+            (Self::Loopback, StreamMode::Realtime, BufferMode::Manual) => Mode::Manual,
         }
     }
 }
@@ -2057,17 +2083,17 @@ pub struct Stats {
     pub nonzero: u64,
     pub timing: u64,
     pub sync: u64,
-    missed: u64,
-    reanchors: u64,
+    pub(crate) missed: u64,
+    pub(crate) reanchors: u64,
     requested: u64,
     resent: u64,
     resend_stale_unique: u64,
     resend_stale_retries: u64,
     resend_udp_unsent: u64,
-    padding: u64,
-    idle_padding: u64,
-    startup_padding: u64,
-    fades: u64,
+    pub(crate) padding: u64,
+    pub(crate) idle_padding: u64,
+    pub(crate) startup_padding: u64,
+    pub(crate) fades: u64,
 }
 
 impl Stats {
@@ -2095,7 +2121,7 @@ pub struct Runtime<'a> {
 }
 
 #[derive(Debug)]
-struct CaptureInterrupted;
+pub(crate) struct CaptureInterrupted;
 
 impl std::fmt::Display for CaptureInterrupted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2120,15 +2146,26 @@ pub fn run(
     } else {
         None
     };
-    run_session(
-        device,
-        config,
-        credentials,
-        source,
-        runtime,
-        capture.as_ref(),
-        status,
-    )
+    match config.stream_mode {
+        StreamMode::Realtime => run_session(
+            device,
+            config,
+            credentials,
+            source,
+            runtime,
+            capture.as_ref(),
+            status,
+        ),
+        StreamMode::Buffered => crate::buffered_stream::run_buffered(
+            device,
+            config,
+            credentials,
+            source,
+            runtime,
+            capture.as_ref(),
+            status,
+        ),
+    }
 }
 
 fn run_session(
@@ -2794,7 +2831,7 @@ fn rtp_timestamp(frame: u64) -> u32 {
     (frame as u32).wrapping_add(DECLARED_FRAMES)
 }
 
-fn quiet_tone(start: u64, pcm: &mut [u8; PCM_BYTES]) {
+pub(crate) fn quiet_tone(start: u64, pcm: &mut [u8; PCM_BYTES]) {
     for (index, stereo) in pcm.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let time = (start + index as u64) as f32 / RATE as f32;
         let end = QUIET_TONE_FRAMES as f32 / RATE as f32;

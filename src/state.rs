@@ -32,6 +32,7 @@ const LOG_LIMIT: u64 = 4 * 1024 * 1024;
 const LOG_QUEUE_LIMIT: usize = 256;
 pub const BUFFER_MS: std::ops::RangeInclusive<u32> = 15..=400;
 pub const DEFAULT_BUFFER_MS: u32 = 60;
+pub const BUFFERED_TARGET_MS: u32 = 2_000;
 
 #[derive(Clone)]
 pub struct Log(Arc<LogFile>);
@@ -286,11 +287,20 @@ pub struct Config {
     pub target: Option<String>,
     pub auto_connect: bool,
     pub reconnect: bool,
+    pub stream_mode: StreamMode,
     pub buffer_mode: BufferMode,
     pub buffer_ms: u32,
     pub sender_id: Uuid,
     pub update_check: bool,
     pub last_notified_version: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StreamMode {
+    #[default]
+    Realtime,
+    Buffered,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -307,6 +317,7 @@ impl Default for Config {
             target: None,
             auto_connect: false,
             reconnect: true,
+            stream_mode: StreamMode::Realtime,
             buffer_mode: BufferMode::Auto,
             buffer_ms: DEFAULT_BUFFER_MS,
             sender_id: Uuid::new_v4(),
@@ -595,13 +606,16 @@ mod tests {
         )?;
         assert!(legacy.update_check);
         assert_eq!(legacy.last_notified_version, None);
+        assert_eq!(legacy.stream_mode, StreamMode::Realtime);
 
         let mut updated = legacy;
         updated.update_check = false;
         updated.last_notified_version = Some("0.2.1".into());
+        updated.stream_mode = StreamMode::Buffered;
         let roundtrip: Config = serde_json::from_slice(&serde_json::to_vec(&updated)?)?;
         assert!(!roundtrip.update_check);
         assert_eq!(roundtrip.last_notified_version.as_deref(), Some("0.2.1"));
+        assert_eq!(roundtrip.stream_mode, StreamMode::Buffered);
         Ok(())
     }
 

@@ -34,7 +34,7 @@ use windows_sys::w;
 use crate::control::{Request, Server};
 use crate::diagnostics::{self, Phase, Trace};
 use crate::discovery::{self, Device};
-use crate::state::{self, BufferMode, Config, Log, State};
+use crate::state::{self, BufferMode, Config, Log, State, StreamMode};
 use crate::stream::{self, Authorization, Busy, Source, StreamEvent};
 use crate::update::{
     self, CheckOutcome, ReleaseInfo, SemVer, UpdatePhase, UpdateTracker, VerifiedDownload,
@@ -152,6 +152,21 @@ fn reduce_toggle_update_check(
     Ok(true)
 }
 
+fn reduce_set_stream_mode(
+    config: &mut Config,
+    mode: StreamMode,
+    mut persist: impl FnMut(&Config) -> Result<()>,
+) -> Result<bool> {
+    if config.stream_mode == mode {
+        return Ok(false);
+    }
+    let mut updated = config.clone();
+    updated.stream_mode = mode;
+    persist(&updated)?;
+    *config = updated;
+    Ok(true)
+}
+
 #[derive(Clone)]
 struct UpdateHooks {
     check: UpdateChecker,
@@ -177,8 +192,9 @@ impl UpdateHooks {
 
 enum Connection {
     Disconnected,
-    Connecting(BufferMode, u32),
+    Connecting(StreamMode, BufferMode, u32),
     Connected {
+        stream_mode: StreamMode,
         mode: BufferMode,
         buffer_ms: u32,
         name: String,
@@ -203,17 +219,35 @@ impl Connection {
     }
 
     fn snapshot(&self) -> Value {
-        let (phase, mode, effective_ms) = match self {
-            Self::Disconnected => ("disconnected", None, None),
-            Self::Connecting(mode, _) => ("connecting", Some(*mode), None),
+        let (phase, stream_mode, mode, effective_ms) = match self {
+            Self::Disconnected => ("disconnected", None, None, None),
+            Self::Connecting(stream_mode, mode, _) => (
+                "connecting",
+                Some(*stream_mode),
+                (*stream_mode == StreamMode::Realtime).then_some(*mode),
+                None,
+            ),
             Self::Connected {
-                mode, buffer_ms, ..
-            } => ("streaming", Some(*mode), Some(*buffer_ms)),
-            Self::Retry(_) => ("retry_wait", None, None),
-            Self::Disconnecting => ("disconnecting", None, None),
-            Self::Failed(_) => ("failed", None, None),
+                stream_mode,
+                mode,
+                buffer_ms,
+                ..
+            } => (
+                "streaming",
+                Some(*stream_mode),
+                (*stream_mode == StreamMode::Realtime).then_some(*mode),
+                Some(*buffer_ms),
+            ),
+            Self::Retry(_) => ("retry_wait", None, None, None),
+            Self::Disconnecting => ("disconnecting", None, None, None),
+            Self::Failed(_) => ("failed", None, None, None),
         };
-        json!({ "phase": phase, "buffer_mode": mode, "effective_buffer_ms": effective_ms })
+        json!({
+            "phase": phase,
+            "stream_mode": stream_mode,
+            "buffer_mode": mode,
+            "effective_buffer_ms": effective_ms
+        })
     }
 
     fn detail(&self) -> &str {
@@ -235,7 +269,15 @@ impl Connection {
 
     fn header_pill(&self, locale: UiLocale) -> String {
         match self {
-            Self::Connected { buffer_ms, .. } => {
+            Self::Connected {
+                stream_mode: StreamMode::Buffered,
+                ..
+            } => locale.pick("稳连缓冲 · 2s", "Buffered · 2s").into(),
+            Self::Connected {
+                stream_mode: StreamMode::Realtime,
+                buffer_ms,
+                ..
+            } => {
                 if locale.is_english() {
                     format!("Streaming · {buffer_ms} ms")
                 } else {
@@ -256,45 +298,85 @@ impl Connection {
 
     fn buffer_summary(&self, config: &Config, locale: UiLocale) -> String {
         if locale.is_english() {
-            let saved = match config.buffer_mode {
-                BufferMode::Auto => "Auto buffer".into(),
-                BufferMode::Manual => describe_buffer(config.buffer_mode, config.buffer_ms, locale),
+            let saved = match config.stream_mode {
+                StreamMode::Buffered => "Stable Mode (2s Buffer · TCP)".into(),
+                StreamMode::Realtime => match config.buffer_mode {
+                    BufferMode::Auto => "Auto buffer".into(),
+                    BufferMode::Manual => {
+                        describe_buffer(config.buffer_mode, config.buffer_ms, locale)
+                    }
+                },
             };
             return match self {
-                Self::Connecting(BufferMode::Auto, _) => {
+                Self::Connecting(StreamMode::Buffered, _, _) => {
+                    format!(
+                        "This connection: Stable Mode (2s Buffer · TCP).\nNext connection: {saved}."
+                    )
+                }
+                Self::Connecting(StreamMode::Realtime, BufferMode::Auto, _) => {
                     format!("This connection: Auto buffer.\nNext connection: {saved}.")
                 }
-                Self::Connecting(mode, ms) => format!(
+                Self::Connecting(StreamMode::Realtime, mode, ms) => format!(
                     "This connection: {}.\nNext connection: {saved}.",
                     describe_buffer(*mode, *ms, locale)
                 ),
                 Self::Connected {
-                    mode, buffer_ms, ..
+                    stream_mode: StreamMode::Buffered,
+                    ..
+                } => format!(
+                    "Current session · Stable Mode (2s Buffer · TCP)\nNext connection: {saved}."
+                ),
+                Self::Connected {
+                    stream_mode: StreamMode::Realtime,
+                    mode,
+                    buffer_ms,
+                    ..
                 } => format!(
                     "Current session · {}\nNext connection: {saved}.",
                     describe_buffer(*mode, *buffer_ms, locale),
                 ),
+                _ if config.stream_mode == StreamMode::Buffered => format!(
+                    "TCP 2s buffered streaming (UDP buffer applies to Low-Latency Mode).\nNext connection: {saved}."
+                ),
                 _ => format!("Next connection: {saved}."),
             };
         }
-        let saved = match config.buffer_mode {
-            BufferMode::Auto => "自动缓冲".into(),
-            BufferMode::Manual => describe_buffer(config.buffer_mode, config.buffer_ms, locale),
+        let saved = match config.stream_mode {
+            StreamMode::Buffered => "稳连模式 (2s 缓冲 · TCP)".into(),
+            StreamMode::Realtime => match config.buffer_mode {
+                BufferMode::Auto => "自动缓冲".into(),
+                BufferMode::Manual => describe_buffer(config.buffer_mode, config.buffer_ms, locale),
+            },
         };
         match self {
-            Self::Connecting(BufferMode::Auto, _) => {
+            Self::Connecting(StreamMode::Buffered, _, _) => {
+                format!("本次连接使用稳连模式 (2s 缓冲 · TCP)。\n下次连接使用{saved}。")
+            }
+            Self::Connecting(StreamMode::Realtime, BufferMode::Auto, _) => {
                 format!("本次连接使用自动缓冲。\n下次连接使用{saved}。")
             }
-            Self::Connecting(mode, ms) => format!(
+            Self::Connecting(StreamMode::Realtime, mode, ms) => format!(
                 "本次连接使用{}。\n下次连接使用{saved}。",
                 describe_buffer(*mode, *ms, locale)
             ),
             Self::Connected {
-                mode, buffer_ms, ..
+                stream_mode: StreamMode::Buffered,
+                ..
+            } => format!("当前会话 · 稳连模式 (2s 缓冲 · TCP)\n下次连接使用{saved}。"),
+            Self::Connected {
+                stream_mode: StreamMode::Realtime,
+                mode,
+                buffer_ms,
+                ..
             } => format!(
                 "当前会话 · {}\n下次连接使用{saved}。",
                 describe_buffer(*mode, *buffer_ms, locale),
             ),
+            _ if config.stream_mode == StreamMode::Buffered => {
+                format!(
+                    "稳连模式使用 TCP 2s 缓冲（手动/自动 UDP 缓冲仅用于低延迟模式）。\n下次连接使用{saved}。"
+                )
+            }
             _ => format!("下次连接使用{saved}。"),
         }
     }
@@ -349,7 +431,7 @@ impl Job {
         trace: Trace,
         config: Config,
         first_device: Option<Device>,
-        next_buffer: Arc<Mutex<(BufferMode, u32)>>,
+        next_buffer: Arc<Mutex<(StreamMode, BufferMode, u32)>>,
         scan: Scan,
         global_stop: Arc<AtomicBool>,
         locale: UiLocale,
@@ -388,12 +470,16 @@ impl Job {
                 let mut receiver = first_device;
                 let mut retry = Duration::from_secs(2);
                 while !is_stopping() {
-                    (config.buffer_mode, config.buffer_ms) = *next_buffer
+                    (config.stream_mode, config.buffer_mode, config.buffer_ms) = *next_buffer
                         .lock()
                         .unwrap_or_else(|error| error.into_inner());
                     let trace = trace.attempt(Source::Loopback.diagnostic_mode(&config));
                     trace.event(Phase::Connecting, None);
-                    status(Connection::Connecting(config.buffer_mode, config.buffer_ms));
+                    status(Connection::Connecting(
+                        config.stream_mode,
+                        config.buffer_mode,
+                        config.buffer_ms,
+                    ));
                     let candidate = match receiver.take() {
                         Some(receiver) => Ok(receiver),
                         None => scan()
@@ -439,6 +525,7 @@ impl Job {
                                         StreamEvent::Buffer(ms) => ms,
                                     };
                                     let _ = send.send(Connection::Connected {
+                                        stream_mode: config.stream_mode,
                                         mode: config.buffer_mode,
                                         buffer_ms,
                                         name: candidate.name.clone(),
@@ -596,6 +683,20 @@ fn run_with_scan(
     let open = MenuItem::new(locale.pick("打开主窗口", "Open Main Window"), true, None);
     let refresh_item = MenuItem::new(locale.pick("刷新设备", "Refresh Devices"), true, None);
     let disconnect = MenuItem::new(locale.pick("断开", "Disconnect"), false, None);
+    let mode_submenu = Submenu::new(locale.pick("传输模式", "Streaming Mode"), true);
+    let mode_buffered = CheckMenuItem::new(
+        locale.pick("稳连模式 (2s 缓冲)", "Stable Mode (2s Buffer)"),
+        true,
+        config.stream_mode == StreamMode::Buffered,
+        None,
+    );
+    let mode_realtime = CheckMenuItem::new(
+        locale.pick("低延迟模式 (实时)", "Low-Latency Mode (Realtime)"),
+        true,
+        config.stream_mode == StreamMode::Realtime,
+        None,
+    );
+    mode_submenu.append_items(&[&mode_buffered, &mode_realtime])?;
     let auto = CheckMenuItem::new(
         locale.pick("启动此程序时自动连接", "Auto-connect on launch"),
         true,
@@ -645,6 +746,7 @@ fn run_with_scan(
         &refresh_item,
         &disconnect,
         &PredefinedMenuItem::separator(),
+        &mode_submenu,
         &auto,
         &retry,
         &auto_update,
@@ -693,7 +795,11 @@ fn run_with_scan(
     }
     let mut control = Server::start(&state.root)?;
     let (updates, events) = mpsc::channel();
-    let next_buffer = Arc::new(Mutex::new((config.buffer_mode, config.buffer_ms)));
+    let next_buffer = Arc::new(Mutex::new((
+        config.stream_mode,
+        config.buffer_mode,
+        config.buffer_ms,
+    )));
     let global_stop = Arc::new(AtomicBool::new(false));
     let update_download_cancel = Arc::new(AtomicBool::new(false));
     {
@@ -929,6 +1035,41 @@ fn run_with_scan(
                                 dirty = true;
                             }
                         }
+                        Action::SelectStreamMode(mode) => {
+                            match reduce_set_stream_mode(&mut config, mode, |updated| {
+                                state.save_config(updated)
+                            }) {
+                                Ok(changed) => {
+                                    *next_buffer
+                                        .lock()
+                                        .unwrap_or_else(|error| error.into_inner()) =
+                                        (config.stream_mode, config.buffer_mode, config.buffer_ms);
+                                    mode_buffered
+                                        .set_checked(config.stream_mode == StreamMode::Buffered);
+                                    mode_realtime
+                                        .set_checked(config.stream_mode == StreamMode::Realtime);
+                                    window.sync_stream_mode(&config);
+                                    if changed {
+                                        window.save_feedback(locale.pick(
+                                            "已保存，下次连接生效。",
+                                            "Saved. Takes effect on next connection.",
+                                        ));
+                                    }
+                                    dirty = true;
+                                }
+                                Err(error) => {
+                                    state
+                                        .log
+                                        .write(format!("save stream_mode failed: {error:#}"));
+                                    window.sync_stream_mode(&config);
+                                    window.save_feedback(locale.pick(
+                                        "保存失败，请查看日志后重试。",
+                                        "Failed to save. Check the log and try again.",
+                                    ));
+                                    dirty = true;
+                                }
+                            }
+                        }
                         Action::SaveBuffer => {
                             let mut updated = config.clone();
                             updated.buffer_mode = window.buffer_mode();
@@ -948,7 +1089,7 @@ fn run_with_scan(
                                     *next_buffer
                                         .lock()
                                         .unwrap_or_else(|error| error.into_inner()) =
-                                        (config.buffer_mode, config.buffer_ms);
+                                        (config.stream_mode, config.buffer_mode, config.buffer_ms);
                                     window.restore_manual_value(config.buffer_ms);
                                     window.save_feedback(locale.pick(
                                         "已保存，下次连接生效。",
@@ -1078,7 +1219,11 @@ fn run_with_scan(
                             global_stop.clone(),
                             locale,
                         )?);
-                        connection = Connection::Connecting(config.buffer_mode, config.buffer_ms);
+                        connection = Connection::Connecting(
+                            config.stream_mode,
+                            config.buffer_mode,
+                            config.buffer_ms,
+                        );
                     } else {
                         connection = Connection::Failed(
                             locale
@@ -1139,6 +1284,45 @@ fn run_with_scan(
                     dirty = true;
                 } else if event.id == *disconnect.id() {
                     disconnect_requested = true;
+                } else if event.id == *mode_buffered.id() || event.id == *mode_realtime.id() {
+                    let selected = if event.id == *mode_buffered.id() {
+                        StreamMode::Buffered
+                    } else {
+                        StreamMode::Realtime
+                    };
+                    match reduce_set_stream_mode(&mut config, selected, |updated| {
+                        state.save_config(updated)
+                    }) {
+                        Ok(changed) => {
+                            *next_buffer
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner()) =
+                                (config.stream_mode, config.buffer_mode, config.buffer_ms);
+                            mode_buffered.set_checked(config.stream_mode == StreamMode::Buffered);
+                            mode_realtime.set_checked(config.stream_mode == StreamMode::Realtime);
+                            window.sync_stream_mode(&config);
+                            if changed {
+                                window.save_feedback(locale.pick(
+                                    "已保存，下次连接生效。",
+                                    "Saved. Takes effect on next connection.",
+                                ));
+                            }
+                            dirty = true;
+                        }
+                        Err(error) => {
+                            state
+                                .log
+                                .write(format!("save stream_mode from menu failed: {error:#}"));
+                            mode_buffered.set_checked(config.stream_mode == StreamMode::Buffered);
+                            mode_realtime.set_checked(config.stream_mode == StreamMode::Realtime);
+                            window.sync_stream_mode(&config);
+                            diag_note = format!(
+                                "{} · {error}",
+                                locale.pick("保存配置失败", "Failed to save config")
+                            );
+                            dirty = true;
+                        }
+                    }
                 } else if event.id == *auto.id() {
                     let enabled = auto.is_checked();
                     match reduce_toggle_auto_connect(
@@ -1486,7 +1670,11 @@ fn run_with_scan(
                     global_stop.clone(),
                     locale,
                 )?);
-                connection = Connection::Connecting(config.buffer_mode, config.buffer_ms);
+                connection = Connection::Connecting(
+                    config.stream_mode,
+                    config.buffer_mode,
+                    config.buffer_ms,
+                );
                 dirty = true;
             }
             if let Ok(call) = control.calls.try_recv()
@@ -1502,6 +1690,7 @@ fn run_with_scan(
                                 "pid": std::process::id(),
                                 "target": { "id": config.target, "name": target_name },
                                 "connection": connection.snapshot(),
+                                "stream_mode": config.stream_mode,
                                 "buffer": { "mode": config.buffer_mode, "manual_ms": config.buffer_ms },
                                 "auto_connect": config.auto_connect,
                                 "reconnect": config.reconnect,
@@ -1561,6 +1750,7 @@ fn run_with_scan(
                                     connection = Connection::Disconnecting;
                                 } else {
                                     connection = Connection::Connecting(
+                                        config.stream_mode,
                                         config.buffer_mode,
                                         config.buffer_ms,
                                     );
@@ -1581,6 +1771,27 @@ fn run_with_scan(
                             dirty = true;
                             connection.snapshot()
                         }
+                        Request::StreamMode { mode } => {
+                            if reduce_set_stream_mode(&mut config, *mode, |updated| {
+                                state.save_config(updated)
+                            })? {
+                                *next_buffer
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner()) =
+                                    (config.stream_mode, config.buffer_mode, config.buffer_ms);
+                                mode_buffered
+                                    .set_checked(config.stream_mode == StreamMode::Buffered);
+                                mode_realtime
+                                    .set_checked(config.stream_mode == StreamMode::Realtime);
+                                window.sync_stream_mode(&config);
+                                window.save_feedback(locale.pick(
+                                    "已保存，下次连接生效。",
+                                    "Saved. Takes effect on next connection.",
+                                ));
+                                dirty = true;
+                            }
+                            json!({ "stream_mode": config.stream_mode })
+                        }
                         Request::BufferAuto | Request::BufferManual { .. } => {
                             let mut updated = config.clone();
                             match call.request {
@@ -1598,7 +1809,7 @@ fn run_with_scan(
                                 *next_buffer
                                     .lock()
                                     .unwrap_or_else(|error| error.into_inner()) =
-                                    (config.buffer_mode, config.buffer_ms);
+                                    (config.stream_mode, config.buffer_mode, config.buffer_ms);
                                 window.sync_buffer(&config);
                                 window.save_feedback(locale.pick(
                                     "已保存，下次连接生效。",
@@ -1792,7 +2003,19 @@ fn run_with_scan(
                 disconnect.set_enabled(can_disconnect);
                 let summary = match &connection {
                     Connection::Connected {
-                        mode, buffer_ms, ..
+                        stream_mode: StreamMode::Buffered,
+                        ..
+                    } => {
+                        format!(
+                            "{label} · {} · {target}",
+                            locale.pick("稳连模式 (2s 缓冲)", "Stable Mode (2s Buffer)")
+                        )
+                    }
+                    Connection::Connected {
+                        stream_mode: StreamMode::Realtime,
+                        mode,
+                        buffer_ms,
+                        ..
                     } => {
                         format!(
                             "{label} · {} · {target}",

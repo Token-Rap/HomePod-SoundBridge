@@ -240,12 +240,26 @@ impl Channel {
 
     #[cfg(test)]
     pub fn mock_reply(&mut self, request: &Message, body: &[u8]) -> Result<()> {
+        self.mock_reply_status(request, 200, "OK", body)
+    }
+
+    #[cfg(test)]
+    pub fn mock_reply_status(
+        &mut self,
+        request: &Message,
+        status: u16,
+        reason: &str,
+        body: &[u8],
+    ) -> Result<()> {
         let protocol = request
             .line
             .split_ascii_whitespace()
             .nth(2)
             .context("missing request protocol")?;
-        let mut reply = format!("{protocol} 200 OK\r\nContent-Length: {}\r\n", body.len());
+        let mut reply = format!(
+            "{protocol} {status} {reason}\r\nContent-Length: {}\r\n",
+            body.len()
+        );
         if let Some(cseq) = request.header("cseq") {
             reply.push_str(&format!("CSeq: {cseq}\r\n"));
         }

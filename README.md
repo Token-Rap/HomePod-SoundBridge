@@ -6,7 +6,7 @@
   <img src="docs/images/hero-showcase.png" alt="HomePod SoundBridge Windows Desktop App Showcase" width="100%" />
 </p>
 
-HomePod SoundBridge captures audio from the default Windows playback device via WASAPI loopback and streams it to a single HomePod on the same local network using AirPlay 2 with NTP timing. Windows continues playing through its default audio device, and the app runs cleanly in the notification area with a modern native desktop control window and a scriptable local control CLI.
+HomePod SoundBridge captures audio from the default Windows playback device via WASAPI loopback and streams it to a single HomePod on the same local network over AirPlay 2. Choose between **Stable Mode (AirPlay 2 Buffered Audio, Type 103 over TCP with ~2 s headroom)** for maximum dropout immunity on busy Wi-Fi, or **Low-Latency Mode (AirPlay 2 Realtime Audio, Type 96 over UDP with `15–400 ms` adaptive/manual buffering)** for tighter audio-video lip-sync. Windows continues playing through its default audio device, and the app runs cleanly in the notification area with a modern native desktop control window and a scriptable local control CLI.
 
 > **Requirements:** Windows 10 version 2004 or newer (Windows 10 / Windows 11, x64) and an IPv4 HomePod on the same local network.
 
@@ -14,8 +14,8 @@ HomePod SoundBridge captures audio from the default Windows playback device via 
 
 ## Highlights
 
-- **Native Desktop & Tray UI** — Clean Windows 10/11 interface showing live streaming state, active effective buffer, discovered HomePods (`HomePod`, `HomePod mini`, `HomePod (2nd gen)`), one-click refresh/connect/disconnect, and synced tray controls.
-- **Adaptive & Manual Buffering (`15–400 ms`)** — Automatic mode starts at `60 ms` and adapts continuously to network timing and retransmission requests; or lock in a manual target from `15` to `400 ms`.
+- **Native Desktop & Tray UI** — Clean Windows 10/11 interface showing live streaming state, active transport mode and buffer, discovered HomePods (`HomePod`, `HomePod mini`, `HomePod (2nd gen)`), one-click mode/refresh/connect/disconnect controls, and synced tray menus.
+- **Dual-Mode AirPlay 2 Streaming (`Buffered` Type 103 + `Realtime` Type 96)** — Switch seamlessly between **Stable Mode (2s Buffer)** using AirPlay 2 Buffered Audio (stream type `103` over TCP, lossless 16-bit/44.1 kHz ALAC, gPTP clock sync, ~2 s receiver buffer headroom) and **Low-Latency Mode (Realtime)** using AirPlay 2 Realtime Audio (stream type `96` over UDP, NTP timing, adaptive `60 ms` start or manual `15–400 ms` buffer).
 - **Resilient Connection Lifecycle** — Optional **Auto-connect on launch**, independent **Auto-reconnect on drop** with `2–30 s` backoff, and pre-playback idle checks so active HomePod playback is respected.
 - **Privacy-First Local Dropout Diagnostics** — Mark an audio glitch directly from the main window, tray menu, or CLI and inspect a local timing/retransmission summary. All diagnostics stay on your PC; audio samples and PINs are never recorded.
 - **Privacy-First Update Notifications** — Background checks against official GitHub Releases over HTTPS (no telemetry or identifiers), native Windows tray notification, an in-window update banner, tray menu triggers, and SHA-256 verified downloads without silent auto-install.
@@ -52,12 +52,15 @@ HomePod SoundBridge captures audio from the default Windows playback device via 
    - Select a HomePod in the **Discovered Devices** list and click **Connect** (or double-click a device row), or pick a receiver from the notification-area tray menu (**Connect to HomePod**).
    - Closing the main window hides HomePod SoundBridge to the system tray without interrupting audio. Use **Open Main Window** to reopen it, **Disconnect** to stop streaming, or **Quit** to exit cleanly.
 
-### Startup & Buffer Behavior
+### Startup, Streaming Mode & Buffer Behavior
 
 - Pass the `tray` argument (`.\HomePodSoundBridge.exe tray`) to launch directly in the notification area with the window hidden.
 - Set `SOUNDBRIDGE_LANG=en` before launch to run the desktop window and tray menu in English (matching the screenshots above).
 - Toggle **Auto-connect on launch** and **Auto-reconnect on drop** (enabled by default with 2–30 s backoff) from either the main window or the tray menu. HomePod SoundBridge checks whether the receiver already reports an active session before opening audio.
-- Choose **Auto buffer** (automatic buffering, starting at 60 ms) or enter a manual value between `15` and `400 ms` and click **Save Buffer**. Changes apply on the next connection attempt (including automatic reconnects) while the current session keeps its active setting. Switching back to automatic preserves your previous manual value.
+- Choose between **Stable Mode (2s Buffer)** and **Low-Latency Mode (Realtime)** from the main window, the tray menu (**Streaming Mode**), or `ctl mode buffered` / `ctl mode realtime`:
+  - **Stable Mode (2s Buffer):** Uses AirPlay 2 Buffered Audio (Type 103 over TCP with lossless 44.1 kHz / 16-bit ALAC and IEEE 802.1AS gPTP timing on UDP 319/320) to maintain ~2 seconds of receiver buffer headroom for smooth music playback over spiky Wi-Fi. Manual and automatic UDP buffer settings do not apply in this mode.
+  - **Low-Latency Mode (Realtime):** Uses AirPlay 2 Realtime Audio (Type 96 over UDP with NTP timing). Choose **Auto buffer** (automatic buffering, starting at `60 ms`) or enter a manual value between `15` and `400 ms` and click **Save Buffer**.
+- Streaming mode and buffer changes are persisted to `config.json` and apply on the next connection attempt (including automatic reconnects) while the current session keeps its active setting. Switching back to automatic preserves your previous manual value.
 
 ### Update Notifications & Safe Downloads
 
@@ -80,16 +83,19 @@ $app = '.\HomePodSoundBridge.exe'
 & $app ctl refresh | Out-String
 & $app ctl devices | Out-String
 & $app ctl connect '<receiver ID>' | Out-String
+& $app ctl mode buffered | Out-String
+& $app ctl mode realtime | Out-String
 & $app ctl buffer manual 90 | Out-String
 & $app ctl disconnect | Out-String
 ```
 
 | Command after `HomePodSoundBridge.exe` | Action |
 | --- | --- |
-| `ctl status` | Read connection phase, saved receiver and toggles, effective buffer, window visibility, discovery state, and latest update status. |
+| `ctl status` | Read connection phase, saved receiver and toggles, saved and active `stream_mode`, effective buffer, window visibility, discovery state, and latest update status. |
 | `ctl devices`, `ctl refresh` | Read the discovered receiver list or start a fresh scan. Wait for `scanning` to become `false` and inspect `last_result`. |
 | `ctl connect <receiver>`, `ctl disconnect` | Start or stop the tray stream using a receiver ID or an exact unique display name. |
-| `ctl buffer auto`, `ctl buffer manual <ms>` | Save the next connection's buffer mode (`15..400` ms). Switching to automatic retains the manual value. |
+| `ctl mode buffered`, `ctl mode realtime` | Switch the next connection between **Stable Mode (2s Buffer, Type 103 TCP)** and **Low-Latency Mode (Realtime, Type 96 UDP)**. |
+| `ctl buffer auto`, `ctl buffer manual <ms>` | Save the next Low-Latency connection's UDP buffer mode (`15..400` ms). Switching to automatic retains the manual value. |
 | `ctl reconnect on`, `ctl reconnect off`, `ctl reconnect now` | Toggle automatic retry or request an immediate reconnect to the saved receiver currently visible in discovery. |
 | `ctl auto-connect on`, `ctl auto-connect off` | Save whether the next tray launch automatically connects. |
 | `ctl check-update`, `ctl update-check on`, `ctl update-check off` | Trigger an asynchronous GitHub Releases update check or toggle automatic background update checks. |
@@ -116,7 +122,7 @@ $app = '.\HomePodSoundBridge.exe'
 
 ### Current Scope
 
-HomePod SoundBridge targets a single IPv4 HomePod using AirPlay 2 with NTP timing and controls the Windows sender side. Stereo pairs, PTP-only receivers, AirPlay 1, remote receiver volume control, Windows default output switching, shared device passwords, and Apple account access are outside the current scope.
+HomePod SoundBridge targets a single IPv4 HomePod over AirPlay 2 (Buffered Type 103 TCP with gPTP timing, or Realtime Type 96 UDP with NTP timing) and controls the Windows sender side. Stereo pairs, multi-room sync groups, AirPlay 1, remote receiver volume control, Windows default output switching, shared device passwords, and Apple account access are outside the current scope.
 
 ---
 

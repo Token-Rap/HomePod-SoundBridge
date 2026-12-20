@@ -1,12 +1,14 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod adaptive;
+mod buffered_stream;
 mod capture;
 mod channel;
 mod control;
 mod diagnostics;
 mod discovery;
 mod pairing;
+mod ptp;
 mod realtime;
 mod state;
 mod stream;
@@ -315,8 +317,12 @@ fn run_command(state: &State, args: &[&str]) -> Result<()> {
                     }
                 },
             )?;
+            let unit = match config.stream_mode {
+                state::StreamMode::Buffered => "TCP buffered frames",
+                state::StreamMode::Realtime => "UDP packets",
+            };
             println!(
-                "Transport: {} UDP packets sent, {} with nonzero audio, {} timing replies",
+                "Transport: {} {unit} sent, {} with nonzero audio, {} timing exchanges",
                 counters.sent, counters.nonzero, counters.timing
             );
             if matches!(source, Source::QuietTone) {
