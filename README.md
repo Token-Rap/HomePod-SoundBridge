@@ -60,7 +60,7 @@ HomePod SoundBridge captures audio from the default Windows playback device via 
 - Choose between **Stable Mode (2s Buffer)** and **Low-Latency Mode (Realtime)** from the main window, the tray menu (**Streaming Mode**), or `ctl mode buffered` / `ctl mode realtime`:
   - **Stable Mode (2s Buffer):** Uses AirPlay 2 Buffered Audio (Type 103 over TCP with lossless 44.1 kHz / 16-bit ALAC and IEEE 802.1AS gPTP timing on UDP 319/320) to maintain ~2 seconds of receiver buffer headroom for smooth music playback over spiky Wi-Fi. Manual and automatic UDP buffer settings do not apply in this mode.
   - **Low-Latency Mode (Realtime):** Uses AirPlay 2 Realtime Audio (Type 96 over UDP with NTP timing). Choose **Auto buffer** (automatic buffering, starting at `60 ms`) or enter a manual value between `15` and `400 ms` and click **Save Buffer**.
-- Streaming mode and buffer changes are persisted to `config.json` and apply on the next connection attempt (including automatic reconnects) while the current session keeps its active setting. Switching back to automatic preserves your previous manual value.
+- Streaming mode changes are persisted to `config.json` and automatically reconnect an active session so the new mode takes effect immediately (while idle changes apply on the next connection). Low-Latency UDP buffer changes are persisted and apply on the next connection attempt while keeping your current session active; switching back to automatic preserves your previous manual value.
 
 ### Update Notifications & Safe Downloads
 
@@ -94,7 +94,7 @@ $app = '.\HomePodSoundBridge.exe'
 | `ctl status` | Read connection phase, saved receiver and toggles, saved and active `stream_mode`, effective buffer, window visibility, discovery state, and latest update status. |
 | `ctl devices`, `ctl refresh` | Read the discovered receiver list or start a fresh scan. Wait for `scanning` to become `false` and inspect `last_result`. |
 | `ctl connect <receiver>`, `ctl disconnect` | Start or stop the tray stream using a receiver ID or an exact unique display name. |
-| `ctl mode buffered`, `ctl mode realtime` | Switch the next connection between **Stable Mode (2s Buffer, Type 103 TCP)** and **Low-Latency Mode (Realtime, Type 96 UDP)**. |
+| `ctl mode buffered`, `ctl mode realtime` | Switch between **Stable Mode (2s Buffer, Type 103 TCP)** and **Low-Latency Mode (Realtime, Type 96 UDP)**; automatically reconnects immediately when streaming. |
 | `ctl buffer auto`, `ctl buffer manual <ms>` | Save the next Low-Latency connection's UDP buffer mode (`15..400` ms). Switching to automatic retains the manual value. |
 | `ctl reconnect on`, `ctl reconnect off`, `ctl reconnect now` | Toggle automatic retry or request an immediate reconnect to the saved receiver currently visible in discovery. |
 | `ctl auto-connect on`, `ctl auto-connect off` | Save whether the next tray launch automatically connects. |

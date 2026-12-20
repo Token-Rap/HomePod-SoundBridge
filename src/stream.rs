@@ -2137,6 +2137,39 @@ pub fn run(
     runtime: Runtime<'_>,
     status: impl FnMut(StreamEvent),
 ) -> Result<Stats> {
+    run_inner(device, config, credentials, source, runtime, None, status)
+}
+
+#[cfg(test)]
+pub(crate) fn run_with_ptp_ports(
+    device: &Device,
+    config: &Config,
+    credentials: Option<&Credentials>,
+    source: Source,
+    runtime: Runtime<'_>,
+    ptp_ports: crate::ptp::PtpPorts,
+    status: impl FnMut(StreamEvent),
+) -> Result<Stats> {
+    run_inner(
+        device,
+        config,
+        credentials,
+        source,
+        runtime,
+        Some(ptp_ports),
+        status,
+    )
+}
+
+fn run_inner(
+    device: &Device,
+    config: &Config,
+    credentials: Option<&Credentials>,
+    source: Source,
+    runtime: Runtime<'_>,
+    ptp_ports: Option<crate::ptp::PtpPorts>,
+    status: impl FnMut(StreamEvent),
+) -> Result<Stats> {
     let capture = if matches!(source, Source::Loopback) {
         Some(
             Capture::start_with_stop(runtime.log, runtime.stop).inspect_err(|_| {
@@ -2156,15 +2189,27 @@ pub fn run(
             capture.as_ref(),
             status,
         ),
-        StreamMode::Buffered => crate::buffered_stream::run_buffered(
-            device,
-            config,
-            credentials,
-            source,
-            runtime,
-            capture.as_ref(),
-            status,
-        ),
+        StreamMode::Buffered => match ptp_ports {
+            Some(ports) => crate::buffered_stream::run_buffered_with_ports(
+                device,
+                config,
+                credentials,
+                source,
+                runtime,
+                capture.as_ref(),
+                ports,
+                status,
+            ),
+            None => crate::buffered_stream::run_buffered(
+                device,
+                config,
+                credentials,
+                source,
+                runtime,
+                capture.as_ref(),
+                status,
+            ),
+        },
     }
 }
 

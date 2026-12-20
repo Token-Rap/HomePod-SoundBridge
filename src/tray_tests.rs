@@ -8,8 +8,10 @@ use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
+use crate::buffered_stream::serve_mock_type103_session;
 use crate::control;
-use crate::stream::mock::{mock_device, serve_cast};
+use crate::ptp::PtpPorts;
+use crate::stream::mock::{mock_device, serve_cast, serve_cast_on};
 
 pub(super) struct MenuCommands {
     pub tray: usize,
@@ -17,6 +19,8 @@ pub(super) struct MenuCommands {
     pub mark: u32,
     pub report: u32,
     pub quit: u32,
+    pub mode_buffered: u32,
+    pub mode_realtime: u32,
 }
 
 impl MenuCommands {
@@ -150,6 +154,20 @@ fn run_case_with_options(
     exit: TestExit,
     verify: impl FnOnce(HWND, &MenuCommands) -> Result<()>,
 ) -> Result<()> {
+    run_case_with_options_and_ptp(root, show, scan, update_hooks, locale, None, exit, verify)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_case_with_options_and_ptp(
+    root: &Path,
+    show: bool,
+    scan: Scan,
+    update_hooks: UpdateHooks,
+    locale: UiLocale,
+    ptp_ports: Option<PtpPorts>,
+    exit: TestExit,
+    verify: impl FnOnce(HWND, &MenuCommands) -> Result<()>,
+) -> Result<()> {
     let app_root = root.to_owned();
     let (command_tx, command_rx) = mpsc::channel();
     let app = thread::spawn(move || -> Result<()> {
@@ -163,6 +181,7 @@ fn run_case_with_options(
             update_hooks,
             locale,
             Some(command_tx),
+            ptp_ports,
         );
         let cleanup = state.finish(&result);
         result.and(cleanup)
@@ -368,30 +387,6 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
             ensure!(ctl(&["status"])?["stream_mode"] == "realtime");
             ensure!(ctl(&["status"])?["connection"]["stream_mode"] == "realtime");
             ensure!(ctl(&["status"])?["connection"]["buffer_mode"] == "auto");
-            ensure!(ctl(&["mode", "buffered"])?["stream_mode"] == "buffered");
-            wait_for("CLI mode buffered reflected in native window", || {
-                has_text(window, "TCP 2s 缓冲模式")
-                    && has_text(window, "下次连接使用稳连模式 (2s 缓冲 · TCP)")
-            })?;
-            ensure!(ctl(&["status"])?["stream_mode"] == "buffered");
-            ensure!(ctl(&["status"])?["connection"]["stream_mode"] == "realtime");
-            click(window, w!("低延迟模式 (实时)"))?;
-            wait_for(
-                "window button switches stream mode back to realtime",
-                || {
-                    ctl(&["status"]).is_ok_and(|data| data["stream_mode"] == "realtime")
-                        && has_text(window, "手动范围 15–400 ms")
-                },
-            )?;
-            click(window, w!("稳连模式 (2s 缓冲)"))?;
-            wait_for("window button switches stream mode to buffered", || {
-                ctl(&["status"]).is_ok_and(|data| data["stream_mode"] == "buffered")
-                    && has_text(window, "TCP 2s 缓冲模式")
-            })?;
-            ensure!(ctl(&["mode", "realtime"])?["stream_mode"] == "realtime");
-            wait_for("CLI mode realtime restored before buffer checks", || {
-                has_text(window, "手动范围 15–400 ms")
-            })?;
             ensure!(ctl(&["auto-connect", "off"])?["auto_connect"] == false);
             ensure!(ctl(&["auto-connect", "on"])?["auto_connect"] == true);
             ensure!(ctl(&["reconnect", "off"])?["reconnect"] == false);
@@ -533,6 +528,23 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
             wait_for("disconnect returns to idle", || has_text(window, "已断开"))?;
             ensure!(ctl(&["status"])?["connection"]["phase"] == "disconnected");
             ensure!(ctl(&["disconnect"])?["phase"] == "disconnected");
+            let mode_reply = ctl(&["mode", "buffered"])?;
+            ensure!(mode_reply["stream_mode"] == "buffered" && mode_reply["reconnecting"] == false);
+            wait_for("CLI mode buffered reflected while idle", || {
+                has_text(window, "TCP 2s 缓冲模式")
+                    && has_text(window, "下次连接使用稳连模式 (2s 缓冲 · TCP)")
+            })?;
+            ensure!(ctl(&["status"])?["connection"]["phase"] == "disconnected");
+            click(window, w!("低延迟模式 (实时)"))?;
+            wait_for(
+                "window button switches stream mode back to realtime while idle",
+                || {
+                    ctl(&["status"]).is_ok_and(|data| {
+                        data["stream_mode"] == "realtime"
+                            && data["connection"]["phase"] == "disconnected"
+                    }) && has_text(window, "手动范围 15–400 ms")
+                },
+            )?;
             click(window, w!("自动调整"))?;
             click(window, w!("保存缓冲"))?;
             wait_for("manual value retained across both directions", || {
@@ -1026,6 +1038,24 @@ fn english_locale_labels_have_no_cjk_characters() {
         Connection::Disconnecting,
         Connection::Failed("Saved HomePod was not found.".into()),
     ];
+    assert!(!contains_cjk(&crate::window::header_subtitle(UiLocale::En)));
+    assert_eq!(
+        crate::window::header_subtitle(UiLocale::En),
+        format!(
+            "Windows System Audio · AirPlay 2 · v{}",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(
+        crate::window::header_subtitle(UiLocale::Zh),
+        format!(
+            "Windows 系统音频 · AirPlay 2 · v{}",
+            env!("CARGO_PKG_VERSION")
+        )
+    );
+    assert_eq!(Connection::Disconnected.header_pill(UiLocale::En), "Ready");
+    assert_eq!(Connection::Disconnected.header_pill(UiLocale::Zh), "待机");
+
     for state in &states {
         assert!(!contains_cjk(state.label(UiLocale::En)));
         assert!(!contains_cjk(&state.header_pill(UiLocale::En)));
@@ -1141,7 +1171,7 @@ fn persist_then_apply_reducer_rolls_back_readonly_config_and_handles_rapid_switc
         ..Config::default()
     };
     let mut auto_pending = true;
-    let mut pending: Option<Device> = None;
+    let mut pending: Option<PendingConnect> = None;
 
     // 1. Read-only / failing save must NOT mutate target, auto_pending, or pending (and never stop active job).
     let err = reduce_select_target(
@@ -1206,10 +1236,10 @@ fn persist_then_apply_reducer_rolls_back_readonly_config_and_handles_rapid_switc
         TargetTransition::Switch
     );
     assert_eq!(config.target.as_deref(), Some(dev_b.id.as_str()));
-    assert_eq!(
-        pending.as_ref().map(|d| d.id.as_str()),
-        Some(dev_b.id.as_str())
-    );
+    assert!(matches!(
+        pending.as_ref(),
+        Some(PendingConnect::Device(d)) if d.id == dev_b.id
+    ));
     Ok(())
 }
 
@@ -1283,5 +1313,304 @@ fn stream_mode_reducer_and_snapshot_cover_buffered_and_realtime() -> Result<()> 
     assert_eq!(rt_snap["stream_mode"], "realtime");
     assert_eq!(rt_snap["buffer_mode"], "manual");
     assert_eq!(rt_snap["effective_buffer_ms"], 80);
+
+    // Verify mode-switch reducer triggers reconnect ONLY when active and never when idle or disconnecting.
+    let dev = Device {
+        name: "Living Room".into(),
+        id: "AA:BB:CC:DD:EE:01".into(),
+        address: std::net::SocketAddr::from(([127, 0, 0, 1], 7000)),
+        model: "AudioAccessory5,1".into(),
+        flags: 4,
+        features: (1 << 43) | (1 << 48) | (1 << 40),
+        access: None,
+        password: false,
+    };
+    let mut cfg = Config {
+        target: Some(dev.id.clone()),
+        stream_mode: StreamMode::Realtime,
+        ..Config::default()
+    };
+    let mut pending: Option<PendingConnect> = None;
+
+    // 1. Failing persist must leave config & pending untouched.
+    assert!(
+        reduce_switch_stream_mode(
+            &mut cfg,
+            &mut pending,
+            true,
+            false,
+            Some(&dev),
+            StreamMode::Buffered,
+            |_| anyhow::bail!("read-only"),
+        )
+        .is_err()
+    );
+    assert_eq!(cfg.stream_mode, StreamMode::Realtime);
+    assert!(pending.is_none());
+
+    // 2. Switching while idle saves only without starting a connection.
+    assert_eq!(
+        reduce_switch_stream_mode(
+            &mut cfg,
+            &mut pending,
+            false,
+            false,
+            Some(&dev),
+            StreamMode::Buffered,
+            |_| Ok(()),
+        )?,
+        StreamModeTransition::SavedOnly
+    );
+    assert_eq!(cfg.stream_mode, StreamMode::Buffered);
+    assert!(pending.is_none());
+
+    // 3. Re-selecting the same mode is a no-op.
+    assert_eq!(
+        reduce_switch_stream_mode(
+            &mut cfg,
+            &mut pending,
+            true,
+            false,
+            Some(&dev),
+            StreamMode::Buffered,
+            |_| Ok(()),
+        )?,
+        StreamModeTransition::Unchanged
+    );
+    assert!(pending.is_none());
+
+    // 4. Switching while actively streaming queues an immediate reconnect to the active device.
+    assert_eq!(
+        reduce_switch_stream_mode(
+            &mut cfg,
+            &mut pending,
+            true,
+            false,
+            Some(&dev),
+            StreamMode::Realtime,
+            |_| Ok(()),
+        )?,
+        StreamModeTransition::Reconnect
+    );
+    assert_eq!(cfg.stream_mode, StreamMode::Realtime);
+    assert!(matches!(
+        pending.as_ref(),
+        Some(PendingConnect::Device(d)) if d.id == dev.id
+    ));
+
+    // 5. Rapid toggle while a reconnect is already pending updates config and keeps pending intact.
+    assert_eq!(
+        reduce_switch_stream_mode(
+            &mut cfg,
+            &mut pending,
+            false,
+            false,
+            Some(&dev),
+            StreamMode::Buffered,
+            |_| Ok(()),
+        )?,
+        StreamModeTransition::UpdatePending
+    );
+    assert_eq!(cfg.stream_mode, StreamMode::Buffered);
+    assert!(matches!(
+        pending.as_ref(),
+        Some(PendingConnect::Device(d)) if d.id == dev.id
+    ));
+
+    // 6. Active job whose target is temporarily absent from rooms falls back to RescanTarget.
+    pending = None;
+    assert_eq!(
+        reduce_switch_stream_mode(
+            &mut cfg,
+            &mut pending,
+            true,
+            false,
+            None,
+            StreamMode::Realtime,
+            |_| Ok(()),
+        )?,
+        StreamModeTransition::Reconnect
+    );
+    assert!(matches!(pending, Some(PendingConnect::RescanTarget)));
+
+    // 7. Switching after a Disconnect request in the same tick saves only and does not override disconnect.
+    pending = None;
+    assert_eq!(
+        reduce_switch_stream_mode(
+            &mut cfg,
+            &mut pending,
+            true,
+            true,
+            Some(&dev),
+            StreamMode::Buffered,
+            |_| Ok(()),
+        )?,
+        StreamModeTransition::SavedOnly
+    );
+    assert_eq!(cfg.stream_mode, StreamMode::Buffered);
+    assert!(pending.is_none());
+    Ok(())
+}
+
+#[test]
+fn switching_stream_mode_while_connected_reconnects_immediately() -> Result<()> {
+    let root = std::env::temp_dir().join(format!("homepod-mode-switch-{}", uuid::Uuid::new_v4()));
+    fs::create_dir_all(&root)?;
+    let config_path = root.join("config.json");
+    fs::write(
+        &config_path,
+        r#"{"target":"test","auto_connect":true,"reconnect":true,"stream_mode":"realtime"}"#,
+    )?;
+
+    let rtsp_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let mut device = mock_device(&rtsp_listener)?;
+    device.features = (1_u64 << 43) | (1_u64 << 48) | (1_u64 << 40);
+
+    // Ephemeral loopback gPTP sockets so the test never collides with UDP 319/320.
+    let receiver_ptp_event = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let receiver_ptp_general = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let ptp_ports = PtpPorts {
+        local_event: 0,
+        local_general: 0,
+        peer_event: receiver_ptp_event.local_addr()?.port(),
+        peer_general: receiver_ptp_general.local_addr()?.port(),
+    };
+
+    let (rt1_tx, rt1_rx) = mpsc::channel();
+    let (buf1_tx, buf1_rx) = mpsc::channel();
+    let (rt2_tx, rt2_rx) = mpsc::channel();
+    let (buf2_tx, buf2_rx) = mpsc::channel();
+
+    let server = thread::spawn(move || -> Result<()> {
+        // Session 1: initial Realtime (Type 96 UDP)
+        serve_cast_on(&rtsp_listener, rt1_tx)?;
+        // Session 2: window button switched to Buffered (Type 103 TCP)
+        let frames_1 =
+            serve_mock_type103_session(&rtsp_listener, &receiver_ptp_event, &receiver_ptp_general)?;
+        buf1_tx.send(frames_1)?;
+        // Session 3: tray menu switched back to Realtime (Type 96 UDP)
+        serve_cast_on(&rtsp_listener, rt2_tx)?;
+        // Session 4: CLI `ctl mode buffered` switched to Buffered (Type 103 TCP)
+        let frames_2 =
+            serve_mock_type103_session(&rtsp_listener, &receiver_ptp_event, &receiver_ptp_general)?;
+        buf2_tx.send(frames_2)?;
+        Ok(())
+    });
+
+    let scan_device = device.clone();
+    run_case_with_options_and_ptp(
+        &root,
+        true,
+        Arc::new(move || Ok(vec![scan_device.clone()])),
+        noop_update_hooks(),
+        UiLocale::Zh,
+        Some(ptp_ports),
+        TestExit::TrayMenu,
+        |window, commands| {
+            let ctl = |args: &[&str]| -> Result<Value> {
+                let reply = control::invoke(&root, Request::parse(args)?)
+                    .with_context(|| format!("ctl {}", args.join(" ")))?;
+                ensure!(reply["protocol"] == 1 && reply["ok"] == true);
+                Ok(reply["data"].clone())
+            };
+
+            // 1. Wait for initial Realtime (Type 96) session.
+            let (_ev1, _aud1) = rt1_rx.recv_timeout(Duration::from_secs(6))?;
+            wait_for("initial realtime session active", || {
+                ctl(&["status"]).is_ok_and(|s| {
+                    s["connection"]["phase"] == "streaming"
+                        && s["connection"]["stream_mode"] == "realtime"
+                }) && has_text(window, "当前会话 · 自动缓冲")
+            })?;
+
+            // 2. Click Stable Mode (2s Buffer) in the main window -> must reconnect immediately into Type 103.
+            click(window, w!("稳连模式 (2s 缓冲)"))?;
+            wait_for(
+                "window switch immediately reconnects in buffered mode",
+                || {
+                    ctl(&["status"]).is_ok_and(|s| {
+                        s["stream_mode"] == "buffered"
+                            && s["connection"]["phase"] == "streaming"
+                            && s["connection"]["stream_mode"] == "buffered"
+                            && s["connection"]["effective_buffer_ms"] == state::BUFFERED_TARGET_MS
+                    }) && has_text(window, "当前会话 · 稳连模式 (2s 缓冲 · TCP)")
+                },
+            )?;
+            thread::sleep(Duration::from_millis(120));
+
+            // 3. Switch back to Low-Latency Mode (Realtime) from the tray menu -> must tear down Type 103 and reconnect Type 96.
+            commands.post(commands.mode_realtime)?;
+            let frames_1 = buf1_rx.recv_timeout(Duration::from_secs(6))?;
+            ensure!(
+                frames_1 > 0,
+                "expected encrypted Type 103 frames before tray mode switch"
+            );
+            let (_ev2, aud2) = rt2_rx.recv_timeout(Duration::from_secs(6))?;
+            wait_for(
+                "tray switch immediately reconnects in realtime mode",
+                || {
+                    ctl(&["status"]).is_ok_and(|s| {
+                        s["stream_mode"] == "realtime"
+                            && s["connection"]["phase"] == "streaming"
+                            && s["connection"]["stream_mode"] == "realtime"
+                    }) && has_text(window, "当前会话 · 自动缓冲")
+                },
+            )?;
+            verify_hidden_stream(&aud2)?;
+
+            // 4. Switch via `ctl mode buffered` while active -> must report reconnecting=true and enter Type 103.
+            let cli_reply = ctl(&["mode", "buffered"])?;
+            ensure!(
+                cli_reply["stream_mode"] == "buffered" && cli_reply["reconnecting"] == true,
+                "expected ctl mode buffered while active to trigger reconnect: {cli_reply}"
+            );
+            wait_for(
+                "ctl mode buffered immediately reconnects in buffered mode",
+                || {
+                    ctl(&["status"]).is_ok_and(|s| {
+                        s["stream_mode"] == "buffered"
+                            && s["connection"]["phase"] == "streaming"
+                            && s["connection"]["stream_mode"] == "buffered"
+                    })
+                },
+            )?;
+            thread::sleep(Duration::from_millis(120));
+
+            // 5. Disconnect and verify mode switches while idle persist WITHOUT auto-connecting.
+            let _ = ctl(&["disconnect"])?;
+            let frames_2 = buf2_rx.recv_timeout(Duration::from_secs(6))?;
+            ensure!(
+                frames_2 > 0,
+                "expected encrypted Type 103 frames before disconnect"
+            );
+            wait_for("disconnected before idle mode switches", || {
+                ctl(&["status"]).is_ok_and(|s| s["connection"]["phase"] == "disconnected")
+            })?;
+            click(window, w!("低延迟模式 (实时)"))?;
+            wait_for(
+                "idle window switch persists realtime without connecting",
+                || {
+                    ctl(&["status"]).is_ok_and(|s| {
+                        s["stream_mode"] == "realtime" && s["connection"]["phase"] == "disconnected"
+                    })
+                },
+            )?;
+            commands.post(commands.mode_buffered)?;
+            wait_for(
+                "idle tray switch persists buffered without connecting",
+                || {
+                    ctl(&["status"]).is_ok_and(|s| {
+                        s["stream_mode"] == "buffered" && s["connection"]["phase"] == "disconnected"
+                    })
+                },
+            )?;
+            let persisted: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
+            ensure!(persisted.stream_mode == StreamMode::Buffered);
+            Ok(())
+        },
+    )?;
+
+    server.join().expect("dual-mode mock receiver panicked")?;
+    let _ = fs::remove_dir_all(root);
     Ok(())
 }

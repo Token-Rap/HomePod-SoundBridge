@@ -71,16 +71,30 @@ impl std::fmt::Display for TeardownIncomplete {
 
 impl std::error::Error for TeardownIncomplete {}
 
+#[derive(Clone, Debug)]
+enum PendingConnect {
+    Device(Device),
+    RescanTarget,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TargetTransition {
     AlreadyActive,
     Switch,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StreamModeTransition {
+    Unchanged,
+    SavedOnly,
+    Reconnect,
+    UpdatePending,
+}
+
 fn reduce_select_target(
     config: &mut Config,
     auto_pending: &mut bool,
-    pending: &mut Option<Device>,
+    pending: &mut Option<PendingConnect>,
     job_active: bool,
     device: &Device,
     force_reconnect: bool,
@@ -100,7 +114,7 @@ fn reduce_select_target(
         *config = updated;
     }
     *auto_pending = false;
-    *pending = Some(device.clone());
+    *pending = Some(PendingConnect::Device(device.clone()));
     Ok(TargetTransition::Switch)
 }
 
@@ -165,6 +179,104 @@ fn reduce_set_stream_mode(
     persist(&updated)?;
     *config = updated;
     Ok(true)
+}
+
+fn reduce_switch_stream_mode(
+    config: &mut Config,
+    pending: &mut Option<PendingConnect>,
+    job_active: bool,
+    disconnect_requested: bool,
+    active_device: Option<&Device>,
+    mode: StreamMode,
+    persist: impl FnMut(&Config) -> Result<()>,
+) -> Result<StreamModeTransition> {
+    if !reduce_set_stream_mode(config, mode, persist)? {
+        return Ok(StreamModeTransition::Unchanged);
+    }
+    if disconnect_requested {
+        return Ok(StreamModeTransition::SavedOnly);
+    }
+    if pending.is_some() {
+        return Ok(StreamModeTransition::UpdatePending);
+    }
+    if job_active && config.target.is_some() {
+        let target = match active_device {
+            Some(device) => PendingConnect::Device(device.clone()),
+            None => PendingConnect::RescanTarget,
+        };
+        *pending = Some(target);
+        return Ok(StreamModeTransition::Reconnect);
+    }
+    Ok(StreamModeTransition::SavedOnly)
+}
+
+fn target_device<'a>(rooms: &'a RoomMenu, config: &Config) -> Option<&'a Device> {
+    let target = config.target.as_deref()?;
+    rooms
+        .items
+        .iter()
+        .find(|(_, device)| device.id.eq_ignore_ascii_case(target))
+        .map(|(_, device)| device)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_stream_mode_transition(
+    transition: StreamModeTransition,
+    config: &Config,
+    next_buffer: &Mutex<(StreamMode, BufferMode, u32)>,
+    mode_buffered: &CheckMenuItem,
+    mode_realtime: &CheckMenuItem,
+    window: &MainWindow,
+    job: &Option<Job>,
+    connection: &mut Connection,
+    log: &Log,
+    dirty: &mut bool,
+    locale: UiLocale,
+) -> bool {
+    *next_buffer
+        .lock()
+        .unwrap_or_else(|error| error.into_inner()) =
+        (config.stream_mode, config.buffer_mode, config.buffer_ms);
+    mode_buffered.set_checked(config.stream_mode == StreamMode::Buffered);
+    mode_realtime.set_checked(config.stream_mode == StreamMode::Realtime);
+    window.sync_stream_mode(config);
+    match transition {
+        StreamModeTransition::Unchanged => false,
+        StreamModeTransition::SavedOnly => {
+            window.save_feedback(locale.pick(
+                "已保存，下次连接生效。",
+                "Saved. Takes effect on next connection.",
+            ));
+            *dirty = true;
+            false
+        }
+        StreamModeTransition::UpdatePending => {
+            log.write(format!(
+                "stream_mode updated to {:?} for pending reconnect",
+                config.stream_mode
+            ));
+            window.save_feedback(
+                locale.pick("已切换模式，正在重新连接…", "Mode changed. Reconnecting…"),
+            );
+            *dirty = true;
+            true
+        }
+        StreamModeTransition::Reconnect => {
+            log.write(format!(
+                "stream_mode switched to {:?}; reconnecting active session",
+                config.stream_mode
+            ));
+            if let Some(active) = job {
+                active.request_stop();
+                *connection = Connection::Disconnecting;
+            }
+            window.save_feedback(
+                locale.pick("已切换模式，正在重新连接…", "Mode changed. Reconnecting…"),
+            );
+            *dirty = true;
+            true
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -288,11 +400,7 @@ impl Connection {
             Self::Retry(_) => locale.pick("等待重连", "Reconnecting").into(),
             Self::Disconnecting => locale.pick("正在断开", "Disconnecting").into(),
             Self::Failed(_) => locale.pick("连接异常", "Connection Error").into(),
-            Self::Disconnected => format!(
-                "{} · v{}",
-                locale.pick("待机", "Ready"),
-                env!("CARGO_PKG_VERSION")
-            ),
+            Self::Disconnected => locale.pick("待机", "Ready").into(),
         }
     }
 
@@ -435,6 +543,7 @@ impl Job {
         scan: Scan,
         global_stop: Arc<AtomicBool>,
         locale: UiLocale,
+        #[cfg(test)] ptp_ports: Option<crate::ptp::PtpPorts>,
     ) -> Result<Self> {
         let target = config.target.clone().context("no HomePod selected")?;
         let stop = Arc::new(AtomicBool::new(false));
@@ -499,38 +608,52 @@ impl Job {
                     let attempt = candidate
                         .inspect_err(|_| trace.event(Phase::DiscoveryFailed, None))
                         .and_then(|candidate| {
+                            let runtime = stream::Runtime {
+                                stop: &stop_signal,
+                                log: &log,
+                                trace: &trace,
+                            };
+                            let on_event = |event| {
+                                let buffer_ms = match event {
+                                    StreamEvent::Ready(ms) => {
+                                        connected_at.set(Some(Instant::now()));
+                                        log.write(format!(
+                                            "{} · {target}",
+                                            locale.pick(
+                                                "已连接 · 正在发送音频",
+                                                "Connected · Streaming audio"
+                                            )
+                                        ));
+                                        ms
+                                    }
+                                    StreamEvent::Buffer(ms) => ms,
+                                };
+                                let _ = send.send(Connection::Connected {
+                                    stream_mode: config.stream_mode,
+                                    mode: config.buffer_mode,
+                                    buffer_ms,
+                                    name: candidate.name.clone(),
+                                });
+                            };
+                            #[cfg(test)]
+                            if let Some(ports) = ptp_ports {
+                                return stream::run_with_ptp_ports(
+                                    &candidate,
+                                    &config,
+                                    credentials.as_ref(),
+                                    Source::Loopback,
+                                    runtime,
+                                    ports,
+                                    on_event,
+                                );
+                            }
                             stream::run(
                                 &candidate,
                                 &config,
                                 credentials.as_ref(),
                                 Source::Loopback,
-                                stream::Runtime {
-                                    stop: &stop_signal,
-                                    log: &log,
-                                    trace: &trace,
-                                },
-                                |event| {
-                                    let buffer_ms = match event {
-                                        StreamEvent::Ready(ms) => {
-                                            connected_at.set(Some(Instant::now()));
-                                            log.write(format!(
-                                                "{} · {target}",
-                                                locale.pick(
-                                                    "已连接 · 正在发送音频",
-                                                    "Connected · Streaming audio"
-                                                )
-                                            ));
-                                            ms
-                                        }
-                                        StreamEvent::Buffer(ms) => ms,
-                                    };
-                                    let _ = send.send(Connection::Connected {
-                                        stream_mode: config.stream_mode,
-                                        mode: config.buffer_mode,
-                                        buffer_ms,
-                                        name: candidate.name.clone(),
-                                    });
-                                },
+                                runtime,
+                                on_event,
                             )
                         });
                     if is_stopping() {
@@ -664,9 +787,12 @@ pub fn run(state: &State, config: Config, show_window: bool) -> Result<()> {
         UiLocale::from_env(),
         #[cfg(test)]
         None,
+        #[cfg(test)]
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_with_scan(
     state: &State,
     mut config: Config,
@@ -675,6 +801,7 @@ fn run_with_scan(
     update_hooks: UpdateHooks,
     locale: UiLocale,
     #[cfg(test)] menu_commands: Option<mpsc::Sender<tests::MenuCommands>>,
+    #[cfg(test)] ptp_ports: Option<crate::ptp::PtpPorts>,
 ) -> Result<()> {
     unsafe { SetProcessDPIAware() };
     let window = MainWindow::new(&state.root, &config, state.log.clone(), locale)?;
@@ -764,6 +891,7 @@ fn run_with_scan(
         use windows_sys::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetMenuItemID};
 
         let popup = menu.hpopupmenu() as _;
+        let mode_popup = mode_submenu.hpopupmenu() as _;
         // check_update, separator, mark, report, logs and quit are appended at the end.
         let count = unsafe { GetMenuItemCount(popup) };
         unsafe {
@@ -772,6 +900,8 @@ fn run_with_scan(
                 GetMenuItemID(popup, count - 4),
                 GetMenuItemID(popup, count - 3),
                 GetMenuItemID(popup, count - 1),
+                GetMenuItemID(mode_popup, 0),
+                GetMenuItemID(mode_popup, 1),
             ]
         }
     };
@@ -791,6 +921,8 @@ fn run_with_scan(
             mark: menu_ids[1],
             report: menu_ids[2],
             quit: menu_ids[3],
+            mode_buffered: menu_ids[4],
+            mode_realtime: menu_ids[5],
         })?;
     }
     let mut control = Server::start(&state.root)?;
@@ -1036,26 +1168,33 @@ fn run_with_scan(
                             }
                         }
                         Action::SelectStreamMode(mode) => {
-                            match reduce_set_stream_mode(&mut config, mode, |updated| {
-                                state.save_config(updated)
-                            }) {
-                                Ok(changed) => {
-                                    *next_buffer
-                                        .lock()
-                                        .unwrap_or_else(|error| error.into_inner()) =
-                                        (config.stream_mode, config.buffer_mode, config.buffer_ms);
-                                    mode_buffered
-                                        .set_checked(config.stream_mode == StreamMode::Buffered);
-                                    mode_realtime
-                                        .set_checked(config.stream_mode == StreamMode::Realtime);
-                                    window.sync_stream_mode(&config);
-                                    if changed {
-                                        window.save_feedback(locale.pick(
-                                            "已保存，下次连接生效。",
-                                            "Saved. Takes effect on next connection.",
-                                        ));
-                                    }
-                                    dirty = true;
+                            let job_active = job
+                                .as_ref()
+                                .is_some_and(|active| !active.stop.load(Ordering::Relaxed));
+                            let active_device = target_device(&rooms, &config).cloned();
+                            match reduce_switch_stream_mode(
+                                &mut config,
+                                &mut pending,
+                                job_active,
+                                disconnect_requested,
+                                active_device.as_ref(),
+                                mode,
+                                |updated| state.save_config(updated),
+                            ) {
+                                Ok(transition) => {
+                                    let _ = apply_stream_mode_transition(
+                                        transition,
+                                        &config,
+                                        &next_buffer,
+                                        &mode_buffered,
+                                        &mode_realtime,
+                                        &window,
+                                        &job,
+                                        &mut connection,
+                                        &state.log,
+                                        &mut dirty,
+                                        locale,
+                                    );
                                 }
                                 Err(error) => {
                                     state
@@ -1218,6 +1357,8 @@ fn run_with_scan(
                             scan.clone(),
                             global_stop.clone(),
                             locale,
+                            #[cfg(test)]
+                            ptp_ports,
                         )?);
                         connection = Connection::Connecting(
                             config.stream_mode,
@@ -1290,24 +1431,33 @@ fn run_with_scan(
                     } else {
                         StreamMode::Realtime
                     };
-                    match reduce_set_stream_mode(&mut config, selected, |updated| {
-                        state.save_config(updated)
-                    }) {
-                        Ok(changed) => {
-                            *next_buffer
-                                .lock()
-                                .unwrap_or_else(|error| error.into_inner()) =
-                                (config.stream_mode, config.buffer_mode, config.buffer_ms);
-                            mode_buffered.set_checked(config.stream_mode == StreamMode::Buffered);
-                            mode_realtime.set_checked(config.stream_mode == StreamMode::Realtime);
-                            window.sync_stream_mode(&config);
-                            if changed {
-                                window.save_feedback(locale.pick(
-                                    "已保存，下次连接生效。",
-                                    "Saved. Takes effect on next connection.",
-                                ));
-                            }
-                            dirty = true;
+                    let job_active = job
+                        .as_ref()
+                        .is_some_and(|active| !active.stop.load(Ordering::Relaxed));
+                    let active_device = target_device(&rooms, &config).cloned();
+                    match reduce_switch_stream_mode(
+                        &mut config,
+                        &mut pending,
+                        job_active,
+                        disconnect_requested,
+                        active_device.as_ref(),
+                        selected,
+                        |updated| state.save_config(updated),
+                    ) {
+                        Ok(transition) => {
+                            let _ = apply_stream_mode_transition(
+                                transition,
+                                &config,
+                                &next_buffer,
+                                &mode_buffered,
+                                &mode_realtime,
+                                &window,
+                                &job,
+                                &mut connection,
+                                &state.log,
+                                &mut dirty,
+                                locale,
+                            );
                         }
                         Err(error) => {
                             state
@@ -1657,18 +1807,24 @@ fn run_with_scan(
                 dirty = true;
             }
             if job.is_none()
-                && let Some(device) = pending.take()
+                && let Some(next_target) = pending.take()
             {
+                let first_device = match next_target {
+                    PendingConnect::Device(device) => Some(device),
+                    PendingConnect::RescanTarget => None,
+                };
                 job = Some(Job::start(
                     state.root.clone(),
                     state.log.clone(),
                     state.trace.clone(),
                     config.clone(),
-                    Some(device),
+                    first_device,
                     next_buffer.clone(),
                     scan.clone(),
                     global_stop.clone(),
                     locale,
+                    #[cfg(test)]
+                    ptp_ports,
                 )?);
                 connection = Connection::Connecting(
                     config.stream_mode,
@@ -1772,25 +1928,36 @@ fn run_with_scan(
                             connection.snapshot()
                         }
                         Request::StreamMode { mode } => {
-                            if reduce_set_stream_mode(&mut config, *mode, |updated| {
-                                state.save_config(updated)
-                            })? {
-                                *next_buffer
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner()) =
-                                    (config.stream_mode, config.buffer_mode, config.buffer_ms);
-                                mode_buffered
-                                    .set_checked(config.stream_mode == StreamMode::Buffered);
-                                mode_realtime
-                                    .set_checked(config.stream_mode == StreamMode::Realtime);
-                                window.sync_stream_mode(&config);
-                                window.save_feedback(locale.pick(
-                                    "已保存，下次连接生效。",
-                                    "Saved. Takes effect on next connection.",
-                                ));
-                                dirty = true;
-                            }
-                            json!({ "stream_mode": config.stream_mode })
+                            let job_active = job
+                                .as_ref()
+                                .is_some_and(|active| !active.stop.load(Ordering::Relaxed));
+                            let active_device = target_device(&rooms, &config).cloned();
+                            let transition = reduce_switch_stream_mode(
+                                &mut config,
+                                &mut pending,
+                                job_active,
+                                false,
+                                active_device.as_ref(),
+                                *mode,
+                                |updated| state.save_config(updated),
+                            )?;
+                            let reconnecting = apply_stream_mode_transition(
+                                transition,
+                                &config,
+                                &next_buffer,
+                                &mode_buffered,
+                                &mode_realtime,
+                                &window,
+                                &job,
+                                &mut connection,
+                                &state.log,
+                                &mut dirty,
+                                locale,
+                            );
+                            json!({
+                                "stream_mode": config.stream_mode,
+                                "reconnecting": reconnecting,
+                            })
                         }
                         Request::BufferAuto | Request::BufferManual { .. } => {
                             let mut updated = config.clone();

@@ -5,8 +5,12 @@ use std::os::windows::io::AsRawSocket;
 use windows_sys::Win32::Networking::WinSock::{SO_RCVBUF, SOL_SOCKET, setsockopt};
 
 fn accept(listener: &TcpListener) -> Result<TcpStream> {
+    accept_within(listener, Duration::from_secs(4))
+}
+
+fn accept_within(listener: &TcpListener, timeout: Duration) -> Result<TcpStream> {
     listener.set_nonblocking(true)?;
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + timeout;
     loop {
         match listener.accept() {
             Ok((stream, _)) => return Ok(stream),
@@ -131,8 +135,22 @@ fn observe_audio(
 }
 
 fn authenticate(listener: &TcpListener, volume: Option<f64>) -> Result<Channel> {
-    let mut channel = Channel::from_stream(accept(listener)?)?;
-    let mut idle = dict([("statusFlags", 4_u64.into())]);
+    authenticate_within(listener, volume, Duration::from_secs(4))
+}
+
+fn authenticate_within(
+    listener: &TcpListener,
+    volume: Option<f64>,
+    timeout: Duration,
+) -> Result<Channel> {
+    let mut channel = Channel::from_stream(accept_within(listener, timeout)?)?;
+    let mut idle = dict([
+        ("statusFlags", 4_u64.into()),
+        (
+            "features",
+            ((1_u64 << 43) | (1_u64 << 48) | (1_u64 << 40)).into(),
+        ),
+    ]);
     if let Some(volume) = volume {
         idle.insert("initialVolume".into(), Value::Real(volume));
     }
@@ -158,7 +176,11 @@ struct MockSession {
 }
 
 fn setup_mock(listener: TcpListener) -> Result<MockSession> {
-    let mut channel = authenticate(&listener, None)?;
+    setup_mock_on(&listener, Duration::from_secs(4))
+}
+
+fn setup_mock_on(listener: &TcpListener, timeout: Duration) -> Result<MockSession> {
+    let mut channel = authenticate_within(listener, None, timeout)?;
     let message = channel.mock_request("SETUP", None)?;
     let body = request_body(&message)?;
     assert_eq!(
@@ -304,7 +326,14 @@ pub(crate) fn serve_cast(
     listener: TcpListener,
     sockets: mpsc::Sender<(TcpStream, UdpSocket)>,
 ) -> Result<()> {
-    let mut session = setup_mock(listener)?;
+    serve_cast_on(&listener, sockets)
+}
+
+pub(crate) fn serve_cast_on(
+    listener: &TcpListener,
+    sockets: mpsc::Sender<(TcpStream, UdpSocket)>,
+) -> Result<()> {
+    let mut session = setup_mock_on(listener, Duration::from_secs(12))?;
     sockets.send((session.events.try_clone()?, session.audio.try_clone()?))?;
     await_teardown(&mut session.channel).map(|_| ())
 }

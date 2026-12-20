@@ -1268,6 +1268,9 @@ impl BufferedReceiver {
 }
 
 #[cfg(test)]
+pub(crate) use tests::serve_mock_type103_session;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use chacha20poly1305::aead::{Aead, Payload};
@@ -1602,8 +1605,12 @@ mod tests {
     }
 
     fn accept_tcp(listener: &TcpListener) -> Result<TcpStream> {
+        accept_tcp_within(listener, Duration::from_secs(4))
+    }
+
+    fn accept_tcp_within(listener: &TcpListener, timeout: Duration) -> Result<TcpStream> {
         listener.set_nonblocking(true)?;
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = Instant::now() + timeout;
         loop {
             match listener.accept() {
                 Ok((stream, _)) => return Ok(stream),
@@ -1644,6 +1651,26 @@ mod tests {
         first_decoded_sample: Option<(i16, i16)>,
     }
 
+    pub(crate) fn serve_mock_type103_session(
+        rtsp_listener: &TcpListener,
+        ptp_event: &UdpSocket,
+        ptp_general: &UdpSocket,
+    ) -> Result<usize> {
+        let summary = run_mock_type103_receiver_on(
+            rtsp_listener,
+            ptp_event,
+            ptp_general,
+            false,
+            false,
+            Duration::from_secs(12),
+        )?;
+        ensure!(
+            summary.teardown_seen,
+            "expected TEARDOWN from buffered session"
+        );
+        Ok(summary.frames_received)
+    }
+
     fn run_mock_type103_receiver(
         rtsp_listener: TcpListener,
         ptp_event: UdpSocket,
@@ -1651,7 +1678,34 @@ mod tests {
         reject_first_anchor_with_400: bool,
         expect_flush_buffered: bool,
     ) -> Result<MockType103Summary> {
-        let mut channel = Channel::from_stream(accept_tcp(&rtsp_listener)?)?;
+        run_mock_type103_receiver_on(
+            &rtsp_listener,
+            &ptp_event,
+            &ptp_general,
+            reject_first_anchor_with_400,
+            expect_flush_buffered,
+            Duration::from_secs(4),
+        )
+    }
+
+    fn run_mock_type103_receiver_on(
+        rtsp_listener: &TcpListener,
+        ptp_event: &UdpSocket,
+        ptp_general: &UdpSocket,
+        reject_first_anchor_with_400: bool,
+        expect_flush_buffered: bool,
+        accept_timeout: Duration,
+    ) -> Result<MockType103Summary> {
+        // Drain any stale loopback PTP packets from a prior session on the same sockets.
+        ptp_general.set_nonblocking(true)?;
+        ptp_event.set_nonblocking(true)?;
+        let mut stale = [0_u8; 256];
+        while ptp_general.recv_from(&mut stale).is_ok() {}
+        while ptp_event.recv_from(&mut stale).is_ok() {}
+        ptp_general.set_nonblocking(false)?;
+        ptp_event.set_nonblocking(false)?;
+
+        let mut channel = Channel::from_stream(accept_tcp_within(rtsp_listener, accept_timeout)?)?;
         let idle = plist_body(dict([
             ("statusFlags", 4_u64.into()),
             (

@@ -185,6 +185,18 @@ impl UiLocale {
     }
 }
 
+/// Returns the main window header subtitle, always displaying the app version across all states.
+pub fn header_subtitle(locale: UiLocale) -> String {
+    format!(
+        "{} · v{}",
+        locale.pick(
+            "Windows 系统音频 · AirPlay 2",
+            "Windows System Audio · AirPlay 2",
+        ),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
     Idle,
@@ -737,11 +749,7 @@ impl MainWindow {
             logo_size,
             logo_bgrx,
             tone: Cell::new(StatusTone::Idle),
-            header_pill: RefCell::new(format!(
-                "{} · v{}",
-                locale.pick("待机", "Ready"),
-                env!("CARGO_PKG_VERSION")
-            )),
+            header_pill: RefCell::new(locale.pick("待机", "Ready").to_owned()),
             stream_mode: Cell::new(config.stream_mode),
             manual_enabled: Cell::new(config.buffer_mode == BufferMode::Manual),
             save_feedback_error: Cell::new(false),
@@ -2115,42 +2123,17 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
 
     unsafe {
         SetBkMode(mem_dc, TRANSPARENT as i32);
-        let old_font = SelectObject(mem_dc, ctx.fonts.title);
-        SetTextColor(mem_dc, TEXT_PRIMARY);
-        let mut title_rc = ctx.rect(68, 15, 250, 23);
-        let title = wide("HomePod SoundBridge");
-        DrawTextW(
-            mem_dc,
-            title.as_ptr(),
-            -1,
-            &mut title_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
+        let old_font = SelectObject(mem_dc, ctx.fonts.badge);
 
-        SelectObject(mem_dc, ctx.fonts.small);
-        SetTextColor(mem_dc, TEXT_MUTED);
-        let mut sub_rc = ctx.rect(68, 39, 250, 18);
-        let sub = wide(ctx.locale.pick(
-            "Windows 系统音频 · AirPlay 2",
-            "Windows System Audio · AirPlay 2",
-        ));
-        DrawTextW(
-            mem_dc,
-            sub.as_ptr(),
-            -1,
-            &mut sub_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-
-        // Top-right live status pill.
+        // Measure and draw top-right live status pill first so the brand header
+        // never collides with it at any DPI or locale.
         let (accent, pill_text_color, pill_bg, pill_border) = ctx.tone.get().colors();
         let pill_text = ctx.header_pill.borrow();
-        SelectObject(mem_dc, ctx.fonts.badge);
         let pill_wide = wide(&pill_text);
         let mut text_size = SIZE::default();
         let text_len = pill_wide.len().saturating_sub(1) as i32;
         GetTextExtentPoint32W(mem_dc, pill_wide.as_ptr(), text_len, &mut text_size);
-        let pill_w_px = (text_size.cx + ctx.scale(38)).clamp(ctx.scale(104), ctx.scale(196));
+        let pill_w_px = (text_size.cx + ctx.scale(38)).clamp(ctx.scale(84), ctx.scale(196));
         let pill_right = ctx.scale(WINDOW_W - 20);
         let pill_rc = RECT {
             left: pill_right - pill_w_px,
@@ -2177,6 +2160,43 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
             pill_wide.as_ptr(),
             -1,
             &mut label_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        let header_left = ctx.scale(68);
+        let header_right = (pill_rc.left - ctx.scale(10)).max(header_left);
+
+        SelectObject(mem_dc, ctx.fonts.title);
+        SetTextColor(mem_dc, TEXT_PRIMARY);
+        let mut title_rc = RECT {
+            left: header_left,
+            top: ctx.scale(15),
+            right: header_right,
+            bottom: ctx.scale(15 + 23),
+        };
+        let title = wide("HomePod SoundBridge");
+        DrawTextW(
+            mem_dc,
+            title.as_ptr(),
+            -1,
+            &mut title_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        SelectObject(mem_dc, ctx.fonts.small);
+        SetTextColor(mem_dc, TEXT_MUTED);
+        let mut sub_rc = RECT {
+            left: header_left,
+            top: ctx.scale(39),
+            right: header_right,
+            bottom: ctx.scale(39 + 18),
+        };
+        let sub = wide(&header_subtitle(ctx.locale));
+        DrawTextW(
+            mem_dc,
+            sub.as_ptr(),
+            -1,
+            &mut sub_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
         SelectObject(mem_dc, old_font);
