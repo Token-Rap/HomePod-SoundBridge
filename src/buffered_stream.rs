@@ -25,14 +25,16 @@ use crate::channel::{Channel, derive, nonce, random, success};
 use crate::diagnostics::{self, Phase, Trace, Window};
 use crate::discovery::Device;
 use crate::pairing::Credentials;
-use crate::ptp::{PtpEngine, PtpPorts, clock_id_from_sender, ns_to_network_time};
+use crate::ptp::{
+    PtpEngine, PtpPorts, clock_id_from_sender, ns_to_network_time, ptp_device_id, ptp_mac_address,
+};
 use crate::realtime::{RealtimeAudioGuard, TimerResolution};
 use crate::state::{BUFFERED_TARGET_MS, Config, Log};
 use crate::stream::{
     CaptureInterrupted, ControlSession, FEEDBACK, FEEDBACK_SLICE, FLUSH_TIMEOUT, FeedbackDecision,
     PLIST, QUIET_TONE_FRAMES, Runtime, Source, Stats, StreamEvent, TEARDOWN_TIMEOUT, Worker,
     authenticate_channel, dict, duration_to_frames, evaluate_feedback_wait, frames_to_duration,
-    plist_body, plist_reply, plist_value_body, port, quiet_tone, sender_mac,
+    plist_body, plist_reply, plist_value_body, port, quiet_tone,
 };
 
 pub const STREAM_TYPE_BUFFERED: u64 = 103;
@@ -40,18 +42,22 @@ pub const AUDIO_FORMAT_ALAC_44100_16_2: u64 = 1 << 18; // 0x40000
 pub const SSRC_ALAC_44100_16_2: u32 = 18 << 24; // 0x12000000
 const SUPPORTS_BUFFERED_AUDIO_BIT: u64 = 1 << 40;
 
-// ALAC uncompressed escape-mode stereo 16-bit frame for 352 samples:
-// 3 (ID_CPE) + 4 (instance=0) + 12 (unused=0) + 1 (partial=1) + 2 (shift=0) + 1 (escape=1)
-// + 32 (numSamples=352) + 352 * 32 (PCM) + 3 (ID_END=7) + 6 (pad) = 11328 bits = 1416 bytes.
-pub const ALAC_ESCAPE_FRAME_BYTES: usize = 1_416;
+// ALAC uncompressed escape-mode stereo 16-bit full frame for 352 samples (matching Apple's
+// ALACEncoder::EncodeStereoEscape when numSamples == mFrameSize == spf == 352):
+// 3 (ID_CPE) + 4 (instance=0) + 12 (unused=0) + 1 (partial=0) + 2 (shift=0) + 1 (escape=1)
+// + 352 * 32 (big-endian interleaved 16-bit L/R PCM) + 3 (ID_END=7) + 6 (pad)
+// = 11296 bits = 1412 bytes.
+pub const ALAC_ESCAPE_FRAME_BYTES: usize = 1_412;
 
-// [2B BE inclusive len][12B RTP hdr][1416B ALAC ciphertext][16B Poly1305 tag][8B LE nonce]
+// [2B BE inclusive len][12B RTP hdr][1412B ALAC ciphertext][16B Poly1305 tag][8B LE nonce]
 pub const BUFFERED_FRAME_BYTES: usize = 2 + 12 + ALAC_ESCAPE_FRAME_BYTES + 16 + 8;
 
 const BUFFER_HEADROOM_NS: u64 = (BUFFERED_TARGET_MS as u64) * 1_000_000;
 const STALL_REANCHOR_MS: u64 = 2_200;
 const TCP_SNDBUF_BYTES: i32 = 64 * 1024;
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const PTP_GM_READY_WAIT: Duration = Duration::from_millis(2_500);
+const PTP_FOLLOW_READY_WAIT: Duration = Duration::from_secs(3);
 const ANCHOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const ANCHOR_RETRY_WINDOW: Duration = Duration::from_secs(5);
 const ANCHOR_RETRY_INTERVAL: Duration = Duration::from_millis(250);
@@ -61,42 +67,36 @@ const QUIET_LEAD_FRAMES: u64 = (RATE as u64) / 2;
 const QUIET_DRAIN_BUFFERED: Duration = Duration::from_millis(2_400);
 
 /// Encodes 352 frames of 16-bit big-endian interleaved stereo PCM into a
-/// spec-compliant Apple Lossless (ALAC) uncompressed escape-mode frame (1,416 bytes).
+/// spec-compliant Apple Lossless (ALAC) full-frame uncompressed escape-mode
+/// packet (1,412 bytes), matching Apple's `ALACEncoder::EncodeStereoEscape`
+/// (`partialFrame = 0` when `numSamples == spf == 352`).
 pub fn encode_alac_escape_16bit_stereo(
     pcm_be: &[u8; PCM_BYTES],
     out: &mut [u8; ALAC_ESCAPE_FRAME_BYTES],
 ) {
-    // Header is 55 bits:
+    // Header is 23 bits:
     //   bits  0..3  : 001 (ID_CPE = 1)
     //   bits  3..7  : 0000 (elementInstanceTag = 0)
     //   bits  7..19 : 0000_0000_0000 (unusedHeader = 0)
-    //   bit  19     : 1 (partialFrame = 1; explicit 32-bit sample count follows)
+    //   bit  19     : 0 (partialFrame = 0; full 352-sample frame matching spf)
     //   bits 20..22 : 00 (bytesShifted = 0)
-    //   bit  22     : 1 (escapeFlag = 1; uncompressed samples)
-    //   bits 23..55 : 352u32 big-endian (0x0000_0160)
+    //   bit  22     : 1 (escapeFlag = 1; uncompressed big-endian PCM samples)
     // Byte 0: 0010_0000 = 0x20
     // Byte 1: 0000_0000 = 0x00
-    // Byte 2: 0001_0010 = 0x12 (bit 0 = bit 31 of 352 = 0)
-    // Byte 3..5: (352 >> 23), (352 >> 15), (352 >> 7) = 0x00, 0x00, 0x02
-    // Byte 6: ((352 & 0x7f) << 1) | (pcm_be[0] >> 7) = 0xC0 | (pcm_be[0] >> 7)
-    let samples = FRAMES as u32;
+    // Byte 2: 0000_0010 | (pcm_be[0] >> 7) = 0x02 | (pcm_be[0] >> 7)
     out[0] = 0x20;
     out[1] = 0x00;
-    out[2] = 0x12 | ((samples >> 31) as u8 & 1);
-    out[3] = ((samples >> 23) & 0xFF) as u8;
-    out[4] = ((samples >> 15) & 0xFF) as u8;
-    out[5] = ((samples >> 7) & 0xFF) as u8;
-    out[6] = (((samples & 0x7F) << 1) as u8) | (pcm_be[0] >> 7);
+    out[2] = 0x02 | (pcm_be[0] >> 7);
 
     // Pack the remaining 1408*8 - 1 bits of PCM shifted left by 1 bit.
     for idx in 0..(PCM_BYTES - 1) {
-        out[7 + idx] = (pcm_be[idx] << 1) | (pcm_be[idx + 1] >> 7);
+        out[3 + idx] = (pcm_be[idx] << 1) | (pcm_be[idx + 1] >> 7);
     }
 
-    // Last 7 bits of pcm_be[PCM_BYTES - 1] occupy bits 7..1 of out[1414];
-    // ID_END (0b111) occupies bit 0 of out[1414] and bits 7..6 of out[1415].
-    out[7 + PCM_BYTES - 1] = (pcm_be[PCM_BYTES - 1] << 1) | 0x01;
-    out[7 + PCM_BYTES] = 0xC0;
+    // Last 7 bits of pcm_be[PCM_BYTES - 1] occupy bits 7..1 of out[1410];
+    // ID_END (0b111) occupies bit 0 of out[1410] and bits 7..6 of out[1411].
+    out[3 + PCM_BYTES - 1] = (pcm_be[PCM_BYTES - 1] << 1) | 0x01;
+    out[3 + PCM_BYTES] = 0xC0;
 }
 
 /// 23-bit buffered sequence number as receivers read RTP header bytes 1..4
@@ -326,9 +326,11 @@ enum BufferedControlCommand {
 fn timing_peer_dict(id: &str, clock_id: Option<u64>, addr: IpAddr) -> Dictionary {
     let mut d = Dictionary::new();
     d.insert("ID".into(), id.into());
-    d.insert("DeviceType".into(), 0_u64.into());
+    d.insert("DeviceType".into(), 0_i64.into());
     if let Some(cid) = clock_id {
-        d.insert("ClockID".into(), cid.into());
+        // Encode as i64 so bplist emits 8-byte 0x13 (matching Apple CoreFoundation & airplay-cli),
+        // never 16-byte 0x14 for bit-63-set clock IDs.
+        d.insert("ClockID".into(), (cid as i64).into());
     }
     d.insert("SupportsClockPortMatchingOverride".into(), false.into());
     d.insert(
@@ -345,21 +347,24 @@ fn build_setrateanchortime_body(
     rate: u64,
 ) -> Result<Vec<u8>> {
     let (secs, frac) = ns_to_network_time(anchor_ns);
+    // Cast 64-bit networkTimeFrac / timeline_id to i64 so Rust's plist serializer ALWAYS emits
+    // 8-byte bplist integer marker 0x13 (matching Apple CoreFoundation CFDictionaryGetInt64 and
+    // airplay-cli's ap2_plist.c) rather than 16-byte marker 0x14 when bit 63 is set (>= 0.5 s).
     plist_body(dict([
-        ("networkTimeTimelineID", timeline_id.into()),
-        ("networkTimeSecs", secs.into()),
-        ("networkTimeFrac", frac.into()),
+        ("networkTimeTimelineID", (timeline_id as i64).into()),
+        ("networkTimeSecs", (secs as i64).into()),
+        ("networkTimeFrac", (frac as i64).into()),
         // HomePod OS 27 rejects anchors missing networkTimeFlags with 400 Bad Request.
-        ("networkTimeFlags", 0_u64.into()),
-        ("rtpTime", u64::from(rtp_time).into()),
-        ("rate", rate.into()),
+        ("networkTimeFlags", 0_i64.into()),
+        ("rtpTime", i64::from(rtp_time).into()),
+        ("rate", (rate as i64).into()),
     ]))
 }
 
 fn build_flushbuffered_body(until_seq: u32, until_ts: u32) -> Result<Vec<u8>> {
     plist_body(dict([
-        ("flushUntilSeq", u64::from(until_seq).into()),
-        ("flushUntilTS", u64::from(until_ts).into()),
+        ("flushUntilSeq", i64::from(until_seq).into()),
+        ("flushUntilTS", i64::from(until_ts).into()),
     ]))
 }
 
@@ -409,7 +414,8 @@ impl BufferedReceiver {
             desynced: false,
         };
 
-        let mac = sender_mac(config);
+        let device_id = ptp_device_id(clock_id);
+        let mac = ptp_mac_address(clock_id);
         let timing_peer_id = uuid::Uuid::new_v4().to_string().to_uppercase();
         let group_uuid = uuid::Uuid::new_v4().to_string().to_uppercase();
         let session_uuid = uuid::Uuid::new_v4().to_string().to_uppercase();
@@ -417,7 +423,7 @@ impl BufferedReceiver {
 
         // Phase 1 SETUP (PTP session + events channel).
         let base = plist_body(dict([
-            ("deviceID", mac.clone().into()),
+            ("deviceID", device_id.into()),
             ("macAddress", mac.into()),
             ("sessionUUID", session_uuid.into()),
             ("groupUUID", group_uuid.into()),
@@ -466,9 +472,16 @@ impl BufferedReceiver {
 
         // Phase 2 SETUP: Buffered Audio Stream (type 103, ALAC 44.1kHz/16-bit/stereo).
         // Omit dataPort, latencyMin, and latencyMax per verified Apple buffered sender rules.
+        // The audio key (`shk`) MUST be the first 32 bytes of the HAP pairing shared secret
+        // (matching Apple senders, OwnTone, and airplay-cli; Control/Events use HKDF-derived keys).
+        ensure!(
+            secret.len() >= 32,
+            "HAP pairing shared secret shorter than 32 bytes"
+        );
         let control_udp = UdpSocket::bind(SocketAddr::new(local, 0))?;
         control_udp.set_nonblocking(true)?;
-        let audio_secret = Zeroizing::new(random::<32>()?);
+        let mut audio_secret = Zeroizing::new([0_u8; 32]);
+        audio_secret.copy_from_slice(&secret[..32]);
         let audio_key = ChaCha20Poly1305::new((&*audio_secret).into());
         let setup = dict([
             ("audioFormat", AUDIO_FORMAT_ALAC_44100_16_2.into()),
@@ -709,13 +722,19 @@ impl BufferedReceiver {
         })
     }
 
-    fn set_rate_anchor_time(&self, rtp_time: u32, anchor_ns: u64, rate: u64) -> Result<u16> {
+    fn set_rate_anchor_time(
+        &self,
+        rtp_time: u32,
+        anchor_ns: u64,
+        timeline_id: u64,
+        rate: u64,
+    ) -> Result<u16> {
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
         self.control_tx
             .try_send(BufferedControlCommand::SetRateAnchorTime {
                 rtp_time,
                 anchor_ns,
-                timeline_id: self.ptp.clock_id(),
+                timeline_id,
                 rate,
                 reply: reply_tx,
             })
@@ -724,6 +743,53 @@ impl BufferedReceiver {
         reply_rx
             .recv_timeout(ANCHOR_REQUEST_TIMEOUT + Duration::from_secs(1))
             .context("timed out waiting for AirPlay SETRATEANCHORTIME confirmation")?
+    }
+
+    /// Waits briefly for the receiver's gPTP servo to settle (at least 3 Delay_Req/Pdelay_Req
+    /// probes plus 250 ms settle) before issuing the initial `SETRATEANCHORTIME`. If a standalone
+    /// HomePod OS 27 ignores our grandmaster while announcing its own clock, switches to follow mode.
+    fn wait_for_ptp_ready(&self, stop: &AtomicBool, log: &Log) -> Result<()> {
+        let gm_deadline = Instant::now() + PTP_GM_READY_WAIT;
+        while Instant::now() < gm_deadline {
+            ensure!(!stop.load(Ordering::Relaxed), "connection cancelled");
+            self.check()?;
+            if self.ptp.is_settled() {
+                log.write(format!(
+                    "AirPlay 2 gPTP clock settled before anchor ({})",
+                    self.ptp.health().snapshot_summary()
+                ));
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        if self.ptp.health().clock_probes() == 0
+            && let Some(peer_gm) = self.ptp.health().peer_gm_clock_id()
+        {
+            log.write(format!(
+                "AirPlay 2 receiver left our gPTP GM unanswered while announcing gm=0x{peer_gm:016x}; switching to follow receiver clock"
+            ));
+            self.ptp.enable_follow_mode();
+            let follow_deadline = Instant::now() + PTP_FOLLOW_READY_WAIT;
+            while Instant::now() < follow_deadline {
+                ensure!(!stop.load(Ordering::Relaxed), "connection cancelled");
+                self.check()?;
+                if self.ptp.is_settled() {
+                    log.write(format!(
+                        "AirPlay 2 gPTP follow-clock locked before anchor ({})",
+                        self.ptp.health().snapshot_summary()
+                    ));
+                    return Ok(());
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+        }
+
+        log.write(format!(
+            "AirPlay 2 gPTP pre-anchor wait elapsed; proceeding with anchor ({})",
+            self.ptp.health().snapshot_summary()
+        ));
+        Ok(())
     }
 
     /// Establishes a rate-1 playback anchor `BUFFER_HEADROOM_NS` ahead of `now`,
@@ -740,11 +806,13 @@ impl BufferedReceiver {
             ensure!(!stop.load(Ordering::Relaxed), "connection cancelled");
             self.check()?;
             let origin = Instant::now();
-            let anchor_ns = self.ptp.clock().at_ns(origin) + BUFFER_HEADROOM_NS;
-            let status = self.set_rate_anchor_time(rtp_time, anchor_ns, 1)?;
+            let timeline_id = self.ptp.master_clock_id();
+            let anchor_ns = self.ptp.master_at_ns(origin) + BUFFER_HEADROOM_NS;
+            let (secs, frac) = ns_to_network_time(anchor_ns);
+            let status = self.set_rate_anchor_time(rtp_time, anchor_ns, timeline_id, 1)?;
             if (200..300).contains(&status) {
                 log.write(format!(
-                    "AirPlay 2 SETRATEANCHORTIME accepted (attempt={attempt}, rtp={rtp_time}, buffer_headroom={} ms, ptp={})",
+                    "AirPlay 2 SETRATEANCHORTIME accepted (attempt={attempt}, rtp={rtp_time}, timeline=0x{timeline_id:016x}, anchor={secs}+0x{frac:016x}, buffer_headroom={} ms, ptp={})",
                     BUFFERED_TARGET_MS,
                     self.ptp.health().snapshot_summary()
                 ));
@@ -971,7 +1039,10 @@ impl BufferedReceiver {
         let _realtime = RealtimeAudioGuard::pro_audio();
         let mut framer = Framer::default();
 
-        let mut rtp_base: u32 = 0;
+        // Wait for the receiver's gPTP servo to converge before anchoring playback.
+        self.wait_for_ptp_ready(stop, log)?;
+        // Non-zero positive 31-bit starting RTP timestamp (never 0, fresh per session).
+        let mut rtp_base: u32 = (u32::from_be_bytes(random()?) & 0x3FFF_FFFF) | 0x0100_0000;
         let (mut origin, mut _anchor_ns) = self.establish_anchor(rtp_base, stop, log)?;
         let mut frame = 0_u64;
         let mut pcm = [0_u8; PCM_BYTES];
@@ -1227,6 +1298,11 @@ mod tests {
     }
 
     fn decode_alac_escape_16bit_stereo(alac: &[u8]) -> Result<Vec<u8>> {
+        ensure!(
+            alac.len() == ALAC_ESCAPE_FRAME_BYTES,
+            "unexpected ALAC escape frame size {}",
+            alac.len()
+        );
         let mut br = BitReader::new(alac);
         ensure!(br.read(3) == 1, "expected ID_CPE tag");
         ensure!(br.read(4) == 0, "expected element instance 0");
@@ -1234,21 +1310,223 @@ mod tests {
         let partial = br.read(1);
         let bytes_shifted = br.read(2);
         let escape = br.read(1);
-        ensure!(partial == 1 && bytes_shifted == 0 && escape == 1);
-        let num_samples = br.read(32) as usize;
-        ensure!(
-            num_samples == FRAMES,
-            "unexpected sample count {num_samples}"
-        );
-        let mut pcm = Vec::with_capacity(num_samples * 4);
-        for _ in 0..num_samples {
+        // Full 352-sample frame matching spf: Apple ALACEncoder::EncodeStereoEscape writes
+        // partialFrame=0, bytesShifted=0, escapeFlag=1 (1,412 bytes total).
+        ensure!(partial == 0 && bytes_shifted == 0 && escape == 1);
+        let mut pcm = Vec::with_capacity(FRAMES * 4);
+        for _ in 0..FRAMES {
             let left = br.read(16) as u16;
             let right = br.read(16) as u16;
             pcm.extend_from_slice(&left.to_be_bytes());
             pcm.extend_from_slice(&right.to_be_bytes());
         }
         ensure!(br.read(3) == 7, "expected ID_END terminator");
+        ensure!(br.read(6) == 0, "expected zero byte-alignment padding");
         Ok(pcm)
+    }
+
+    fn bplist_has_16byte_int_object(bytes: &[u8]) -> Result<bool> {
+        ensure!(
+            bytes.len() >= 40 && &bytes[..8] == b"bplist00",
+            "not a binary plist"
+        );
+        let trailer = &bytes[bytes.len() - 32..];
+        let offset_size = trailer[6] as usize;
+        let num_objects = u64::from_be_bytes(trailer[8..16].try_into()?) as usize;
+        let offset_table_start = u64::from_be_bytes(trailer[24..32].try_into()?) as usize;
+        for idx in 0..num_objects {
+            let pos = offset_table_start + idx * offset_size;
+            let mut obj_off = 0_usize;
+            for b in &bytes[pos..pos + offset_size] {
+                obj_off = (obj_off << 8) | usize::from(*b);
+            }
+            if bytes[obj_off] == 0x14 {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    #[test]
+    fn setrateanchortime_bplist_uses_8byte_int_marker_when_bit63_set() -> Result<()> {
+        // Exact subsecond .983 case where bit 63 of networkTimeFrac is 1 (0xfba5e353_00000000),
+        // plus a peer GM timeline ID with bit 63 set.
+        let anchor_ns = 1_797_785_308_983_000_000_u64;
+        let (expected_secs, expected_frac) = ns_to_network_time(anchor_ns);
+        assert_eq!(expected_frac >> 63, 1, "test requires bit 63 set in frac");
+        let timeline_id = 0x9EE1_9AFF_FE62_7DB1_u64;
+        let rtp_time = 0x1234_5678_u32;
+
+        let body = build_setrateanchortime_body(rtp_time, anchor_ns, timeline_id, 1)?;
+        assert!(
+            !bplist_has_16byte_int_object(&body)?,
+            "SETRATEANCHORTIME must never emit 16-byte 0x14 bplist integers"
+        );
+
+        let mut frac_pattern = vec![0x13_u8];
+        frac_pattern.extend_from_slice(&expected_frac.to_be_bytes());
+        assert!(
+            body.windows(frac_pattern.len()).any(|w| w == frac_pattern),
+            "expected 0x13 8-byte BE networkTimeFrac in bplist"
+        );
+
+        let mut tl_pattern = vec![0x13_u8];
+        tl_pattern.extend_from_slice(&timeline_id.to_be_bytes());
+        assert!(
+            body.windows(tl_pattern.len()).any(|w| w == tl_pattern),
+            "expected 0x13 8-byte BE networkTimeTimelineID in bplist"
+        );
+
+        let parsed = decode_plist_dict(&body)?;
+        assert_eq!(
+            parsed
+                .get("networkTimeSecs")
+                .and_then(Value::as_signed_integer),
+            Some(expected_secs as i64)
+        );
+        assert_eq!(
+            parsed
+                .get("networkTimeFrac")
+                .and_then(Value::as_signed_integer)
+                .map(|v| v as u64),
+            Some(expected_frac)
+        );
+        assert_eq!(
+            parsed
+                .get("networkTimeTimelineID")
+                .and_then(Value::as_signed_integer)
+                .map(|v| v as u64),
+            Some(timeline_id)
+        );
+        assert_eq!(
+            parsed
+                .get("networkTimeFlags")
+                .and_then(Value::as_signed_integer),
+            Some(0)
+        );
+        assert_eq!(
+            parsed.get("rtpTime").and_then(Value::as_signed_integer),
+            Some(i64::from(rtp_time))
+        );
+        assert_eq!(
+            parsed.get("rate").and_then(Value::as_signed_integer),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn alac_escape_frame_decodes_bit_exact_with_real_ffmpeg_when_installed() -> Result<()> {
+        let mut expected_pcm = Vec::with_capacity(10 * PCM_BYTES);
+        let mut alac_frames = Vec::with_capacity(10);
+        for frame_idx in 0..10_usize {
+            let mut pcm = [0_u8; PCM_BYTES];
+            for sample_idx in 0..FRAMES {
+                let t = (frame_idx * FRAMES + sample_idx) as f64 / f64::from(RATE);
+                let l = (12_000.0 * (2.0 * std::f64::consts::PI * 880.0 * t).sin()).round() as i16;
+                let r = (12_000.0 * (2.0 * std::f64::consts::PI * 440.0 * t).cos()).round() as i16;
+                let off = sample_idx * 4;
+                pcm[off..off + 2].copy_from_slice(&l.to_be_bytes());
+                pcm[off + 2..off + 4].copy_from_slice(&r.to_be_bytes());
+            }
+            let mut encoded = [0_u8; ALAC_ESCAPE_FRAME_BYTES];
+            encode_alac_escape_16bit_stereo(&pcm, &mut encoded);
+            assert_eq!(decode_alac_escape_16bit_stereo(&encoded)?, pcm);
+            expected_pcm.extend_from_slice(&pcm);
+            alac_frames.push(encoded);
+        }
+
+        // Build a minimal Core Audio Format (CAF) container with standard 24-byte ALACSpecificConfig
+        // (frameLength = 352) and decode it using an independent real ALAC decoder (ffmpeg) if present.
+        let mut caf = Vec::new();
+        caf.extend_from_slice(b"caff");
+        caf.extend_from_slice(&1_u16.to_be_bytes());
+        caf.extend_from_slice(&0_u16.to_be_bytes());
+        let push_chunk = |dst: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]| {
+            dst.extend_from_slice(tag);
+            dst.extend_from_slice(&(data.len() as i64).to_be_bytes());
+            dst.extend_from_slice(data);
+        };
+        let mut desc = Vec::with_capacity(32);
+        desc.extend_from_slice(&f64::from(RATE).to_be_bytes());
+        desc.extend_from_slice(b"alac");
+        desc.extend_from_slice(&1_u32.to_be_bytes()); // 16-bit
+        desc.extend_from_slice(&0_u32.to_be_bytes()); // bytesPerPacket
+        desc.extend_from_slice(&(FRAMES as u32).to_be_bytes());
+        desc.extend_from_slice(&2_u32.to_be_bytes()); // channels
+        desc.extend_from_slice(&0_u32.to_be_bytes()); // bitsPerChannel
+        push_chunk(&mut caf, b"desc", &desc);
+
+        let mut kuki = Vec::with_capacity(24);
+        kuki.extend_from_slice(&(FRAMES as u32).to_be_bytes());
+        kuki.push(0); // compatibleVersion
+        kuki.push(16); // bitDepth
+        kuki.push(40); // pb
+        kuki.push(10); // mb
+        kuki.push(14); // kb
+        kuki.push(2); // numChannels
+        kuki.extend_from_slice(&255_u16.to_be_bytes()); // maxRun
+        kuki.extend_from_slice(&(ALAC_ESCAPE_FRAME_BYTES as u32).to_be_bytes());
+        kuki.extend_from_slice(&0_u32.to_be_bytes()); // avgBitRate
+        kuki.extend_from_slice(&RATE.to_be_bytes());
+        push_chunk(&mut caf, b"kuki", &kuki);
+
+        let mut pakt = Vec::new();
+        pakt.extend_from_slice(&(alac_frames.len() as i64).to_be_bytes());
+        pakt.extend_from_slice(&((alac_frames.len() * FRAMES) as i64).to_be_bytes());
+        pakt.extend_from_slice(&0_i32.to_be_bytes());
+        pakt.extend_from_slice(&0_i32.to_be_bytes());
+        for _ in &alac_frames {
+            // Varint encoding of 1412 (0x584): 0x8B, 0x04
+            let n = ALAC_ESCAPE_FRAME_BYTES;
+            pakt.push(((n >> 7) as u8 & 0x7F) | 0x80);
+            pakt.push((n as u8) & 0x7F);
+        }
+        push_chunk(&mut caf, b"pakt", &pakt);
+
+        let mut data_chunk = Vec::with_capacity(4 + alac_frames.len() * ALAC_ESCAPE_FRAME_BYTES);
+        data_chunk.extend_from_slice(&0_u32.to_be_bytes());
+        for frame in &alac_frames {
+            data_chunk.extend_from_slice(frame);
+        }
+        push_chunk(&mut caf, b"data", &data_chunk);
+
+        let dir =
+            std::env::temp_dir().join(format!("soundbridge-alac-ffmpeg-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir)?;
+        let caf_path = dir.join("escape.caf");
+        let raw_path = dir.join("decoded.s16be");
+        std::fs::write(&caf_path, &caf)?;
+
+        let status = std::process::Command::new("ffmpeg")
+            .args(["-v", "error", "-y", "-i"])
+            .arg(&caf_path)
+            .args(["-f", "s16be", "-ac", "2", "-ar", "44100"])
+            .arg(&raw_path)
+            .output();
+        match status {
+            Ok(out) => {
+                ensure!(
+                    out.status.success(),
+                    "ffmpeg ALAC decode failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let decoded = std::fs::read(&raw_path)?;
+                assert_eq!(
+                    decoded, expected_pcm,
+                    "ffmpeg independent ALAC decode must match input PCM byte-for-byte"
+                );
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                // CI runner without ffmpeg: pure-Rust Apple ALAC spec decoder already passed above.
+            }
+            Err(err) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return Err(err.into());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 
     #[test]
@@ -1347,6 +1625,7 @@ mod tests {
         frames: usize,
         nonzero: usize,
         first_marker_seen: bool,
+        first_rtp_ts: Option<u32>,
         nonces_unique: bool,
         first_sample: Option<(i16, i16)>,
     }
@@ -1355,6 +1634,8 @@ mod tests {
         frames_received: usize,
         nonzero_frames: usize,
         anchor_attempts: usize,
+        first_anchor_rtp: Option<u32>,
+        first_packet_rtp: Option<u32>,
         flush_buffered_seen: bool,
         feedback_seen: bool,
         teardown_seen: bool,
@@ -1451,6 +1732,11 @@ mod tests {
             .and_then(Value::as_data)
             .context("missing shk")?
             .try_into()?;
+        assert_eq!(
+            shk.as_slice(),
+            &secret[..32],
+            "Type 103 shk must match first 32 bytes of HAP pairing shared secret"
+        );
         let cipher = ChaCha20Poly1305::new(shk.into());
 
         let audio_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -1483,14 +1769,24 @@ mod tests {
         assert_eq!(peers.len(), 2);
         channel.mock_reply(&setpeers, &[])?;
 
-        // Verify gPTP Announce/Sync arrived on our loopback peer sockets.
+        // Verify gPTP Announce/Sync arrived on our loopback peer sockets, then send 3 Delay_Reqs
+        // back to the sender's event port so pre-anchor gPTP settlement completes cleanly.
         ptp_general.set_read_timeout(Some(Duration::from_secs(2)))?;
         ptp_event.set_read_timeout(Some(Duration::from_secs(2)))?;
         let mut ptp_buf = [0_u8; 256];
         let (glen, _) = ptp_general.recv_from(&mut ptp_buf)?;
         assert!(glen >= 34 && (ptp_buf[0] & 0xF0) == 0x10);
-        let (elen, _) = ptp_event.recv_from(&mut ptp_buf)?;
+        let (elen, sender_event_addr) = ptp_event.recv_from(&mut ptp_buf)?;
         assert!(elen >= 34 && (ptp_buf[0] & 0xF0) == 0x10);
+        for seq in 1..=3_u16 {
+            let mut dreq = [0_u8; 44];
+            dreq[0] = 0x11; // majorSdoId=1 | PTP_MSG_DELAY_REQ
+            dreq[1] = 2;
+            dreq[20..30].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 0, 1]);
+            dreq[30..32].copy_from_slice(&seq.to_be_bytes());
+            ptp_event.send_to(&dreq, sender_event_addr)?;
+            thread::sleep(Duration::from_millis(15));
+        }
 
         let stop_reader = Arc::new(AtomicBool::new(false));
         let reader_stop = stop_reader.clone();
@@ -1498,6 +1794,7 @@ mod tests {
             let mut frames = 0_usize;
             let mut nonzero = 0_usize;
             let mut first_marker_seen = false;
+            let mut first_rtp_ts = None;
             let mut last_nonce: Option<u64> = None;
             let mut nonces_unique = true;
             let mut first_sample = None;
@@ -1519,6 +1816,7 @@ mod tests {
                         ensure!(pkt_buf[1] & 0x7F == 103, "expected payload type 103");
                         if frames == 0 {
                             first_marker_seen = (pkt_buf[1] & 0x80) != 0;
+                            first_rtp_ts = Some(u32::from_be_bytes(pkt_buf[4..8].try_into()?));
                         }
                         let ssrc = u32::from_be_bytes(pkt_buf[8..12].try_into()?);
                         ensure!(ssrc == SSRC_ALAC_44100_16_2, "unexpected SSRC 0x{ssrc:08x}");
@@ -1567,12 +1865,14 @@ mod tests {
                 frames,
                 nonzero,
                 first_marker_seen,
+                first_rtp_ts,
                 nonces_unique,
                 first_sample,
             })
         });
 
         let mut anchor_attempts = 0_usize;
+        let mut first_anchor_rtp = None;
         let mut flush_buffered_seen = false;
         let mut feedback_seen = false;
         let teardown_seen;
@@ -1582,6 +1882,10 @@ mod tests {
             match msg.mock_method() {
                 "SETRATEANCHORTIME" => {
                     anchor_attempts += 1;
+                    assert!(
+                        !bplist_has_16byte_int_object(&msg.body)?,
+                        "SETRATEANCHORTIME must use 0x13 8-byte ints, never 0x14"
+                    );
                     let anchor = decode_plist_dict(&msg.body)?;
                     assert_eq!(
                         anchor
@@ -1602,7 +1906,12 @@ mod tests {
                     );
                     assert!(anchor.get("networkTimeSecs").is_some());
                     assert!(anchor.get("networkTimeFrac").is_some());
-                    assert!(anchor.get("rtpTime").is_some());
+                    let rtp = anchor
+                        .get("rtpTime")
+                        .and_then(Value::as_unsigned_integer)
+                        .context("missing rtpTime")? as u32;
+                    assert_ne!(rtp, 0, "initial rtpTime must be non-zero");
+                    first_anchor_rtp.get_or_insert(rtp);
                     if reject_first_anchor_with_400 && anchor_attempts == 1 {
                         channel.mock_reply_status(&msg, 400, "Bad Request", &[])?;
                     } else {
@@ -1645,6 +1954,8 @@ mod tests {
             frames_received: audio_summary.frames,
             nonzero_frames: audio_summary.nonzero,
             anchor_attempts,
+            first_anchor_rtp,
+            first_packet_rtp: audio_summary.first_rtp_ts,
             flush_buffered_seen,
             feedback_seen,
             teardown_seen,
@@ -1732,6 +2043,13 @@ mod tests {
         assert!(
             summary.anchor_attempts >= 2,
             "expected retry after initial 400"
+        );
+        assert!(
+            summary.first_anchor_rtp.is_some()
+                && summary.first_anchor_rtp == summary.first_packet_rtp,
+            "first TCP packet RTP timestamp {:?} must match SETRATEANCHORTIME rtpTime {:?}",
+            summary.first_packet_rtp,
+            summary.first_anchor_rtp
         );
         assert!(
             summary.first_marker_seen,
