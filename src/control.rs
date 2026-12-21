@@ -24,7 +24,7 @@ use windows_sys::Win32::System::Pipes::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
 
-use crate::state::BUFFER_MS;
+use crate::state::{BUFFER_MS, StreamMode};
 
 const VERSION: u32 = 1;
 const MAX_REQUEST: usize = 4096;
@@ -36,6 +36,7 @@ const EXIT_TIMEOUT: u32 = 20_000;
 pub const HELP: &str =
     "ctl status | devices | refresh | disconnect | mark | open-summary | open-logs | check-update | quit
 ctl connect <receiver>
+ctl mode buffered | realtime
 ctl buffer auto | manual <15..400>
 ctl reconnect on | off | now
 ctl auto-connect on | off
@@ -50,6 +51,7 @@ pub enum Request {
     Refresh,
     Connect { target: String },
     Disconnect,
+    StreamMode { mode: StreamMode },
     BufferAuto,
     BufferManual { ms: u32 },
     Reconnect { enabled: bool },
@@ -75,6 +77,12 @@ impl Request {
                 target: (*target).into(),
             },
             ["disconnect"] => Self::Disconnect,
+            ["mode", "buffered"] => Self::StreamMode {
+                mode: StreamMode::Buffered,
+            },
+            ["mode", "realtime"] => Self::StreamMode {
+                mode: StreamMode::Realtime,
+            },
             ["buffer", "auto"] => Self::BufferAuto,
             ["buffer", "manual", value] => Self::BufferManual {
                 ms: value
@@ -837,6 +845,20 @@ mod tests {
         ));
         assert!(Request::parse(&["update-check", "maybe"]).is_err());
         assert!(Request::parse(&["check-update", "extra"]).is_err());
+        assert!(matches!(
+            Request::parse(&["mode", "buffered"])?,
+            Request::StreamMode {
+                mode: StreamMode::Buffered
+            }
+        ));
+        assert!(matches!(
+            Request::parse(&["mode", "realtime"])?,
+            Request::StreamMode {
+                mode: StreamMode::Realtime
+            }
+        ));
+        assert!(Request::parse(&["mode"]).is_err());
+        assert!(Request::parse(&["mode", "invalid"]).is_err());
         Ok(())
     }
 

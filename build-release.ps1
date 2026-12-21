@@ -92,6 +92,7 @@ try {
         if ($Headless) {
             $testArgs += @(
                 '--skip', 'native_window_and_tray_follow_mock_receiver_and_persist_buffer',
+                '--skip', 'switching_stream_mode_while_connected_reconnects_immediately',
                 '--skip', 'dropout_metrics_separate_capture_schedule_resends_and_disconnect'
             )
         }

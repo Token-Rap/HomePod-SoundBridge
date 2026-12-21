@@ -480,6 +480,7 @@ fn mode_label(mode: Option<Mode>) -> &'static str {
     match mode {
         Some(Mode::Auto) => "自动缓冲",
         Some(Mode::Manual) => "手动缓冲",
+        Some(Mode::Buffered) => "稳连缓冲 (2s)",
         Some(Mode::Tone) => "试音",
         None => "未知模式",
     }

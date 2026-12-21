@@ -47,6 +47,7 @@ pub fn utc_ms() -> u64 {
 pub enum Mode {
     Auto,
     Manual,
+    Buffered,
     Tone,
 }
 

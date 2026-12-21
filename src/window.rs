@@ -36,7 +36,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
-use crate::state::{BUFFER_MS, BufferMode, Config, Log};
+use crate::state::{BUFFER_MS, BufferMode, Config, Log, StreamMode};
 
 const CLASS: windows_sys::core::PCWSTR = w!("HomePodCastRust.MainWindow");
 const STYLE: WINDOW_STYLE =
@@ -58,6 +58,8 @@ const OPEN_SUMMARY: usize = 112;
 const OPEN_LOGS: usize = 113;
 const UPDATE_PRIMARY: usize = 114;
 const UPDATE_RELEASE: usize = 115;
+const MODE_BUFFERED: usize = 116;
+const MODE_REALTIME: usize = 117;
 
 const TARGET_LABEL: usize = 201;
 const STATUS_LABEL: usize = 202;
@@ -69,10 +71,11 @@ const SECTION_LABEL: usize = 207;
 const MUTED_LABEL: usize = 208;
 const UPDATE_TITLE_LABEL: usize = 209;
 const UPDATE_DETAIL_LABEL: usize = 210;
+const BUFFER_HINT_LABEL: usize = 211;
 
 const WINDOW_W: i32 = 520;
-const WINDOW_H: i32 = 670;
-const WINDOW_H_BANNER: i32 = 748;
+const WINDOW_H: i32 = 710;
+const WINDOW_H_BANNER: i32 = 788;
 const DEVICE_ROW_H: i32 = 46;
 
 // Light Fluent-inspired studio palette built around SoundBridge ocean teal.
@@ -182,6 +185,18 @@ impl UiLocale {
     }
 }
 
+/// Returns the main window header subtitle, always displaying the app version across all states.
+pub fn header_subtitle(locale: UiLocale) -> String {
+    format!(
+        "{} · v{}",
+        locale.pick(
+            "Windows 系统音频 · AirPlay 2",
+            "Windows System Audio · AirPlay 2",
+        ),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StatusTone {
     Idle,
@@ -242,6 +257,7 @@ pub struct ViewState<'a> {
 
 pub enum Action {
     SaveBuffer,
+    SelectStreamMode(StreamMode),
     Disconnect,
     Show,
     RefreshDevices,
@@ -554,6 +570,7 @@ struct WindowContext {
     logo_bgrx: Vec<u8>,
     tone: Cell<StatusTone>,
     header_pill: RefCell<String>,
+    stream_mode: Cell<StreamMode>,
     manual_enabled: Cell<bool>,
     save_feedback_error: Cell<bool>,
     devices: RefCell<Vec<DeviceRow>>,
@@ -590,8 +607,12 @@ pub struct MainWindow {
     refresh_btn: HWND,
     connect_btn: HWND,
     device_list: HWND,
+    mode_buffered_btn: HWND,
+    mode_realtime_btn: HWND,
+    buffer_hint: HWND,
     auto_buffer: HWND,
     buffer: HWND,
+    save_btn: HWND,
     buffer_status: HWND,
     save_status: HWND,
     auto_connect: HWND,
@@ -728,11 +749,8 @@ impl MainWindow {
             logo_size,
             logo_bgrx,
             tone: Cell::new(StatusTone::Idle),
-            header_pill: RefCell::new(format!(
-                "{} · v{}",
-                locale.pick("待机", "Ready"),
-                env!("CARGO_PKG_VERSION")
-            )),
+            header_pill: RefCell::new(locale.pick("待机", "Ready").to_owned()),
+            stream_mode: Cell::new(config.stream_mode),
             manual_enabled: Cell::new(config.buffer_mode == BufferMode::Manual),
             save_feedback_error: Cell::new(false),
             devices: RefCell::new(Vec::new()),
@@ -754,8 +772,12 @@ impl MainWindow {
             refresh_btn: null_mut(),
             connect_btn: null_mut(),
             device_list: null_mut(),
+            mode_buffered_btn: null_mut(),
+            mode_realtime_btn: null_mut(),
+            buffer_hint: null_mut(),
             auto_buffer: null_mut(),
             buffer: null_mut(),
+            save_btn: null_mut(),
             buffer_status: null_mut(),
             save_status: null_mut(),
             auto_connect: null_mut(),
@@ -928,10 +950,10 @@ impl MainWindow {
             EnableWindow(window.connect_btn, 0);
         }
 
-        // Card 3: Network Buffer & Connection Options (y = 406..570)
+        // Card 3: Streaming Mode, Network Buffer & Connection Options (y = 406..610)
         create(
             w!("Static"),
-            locale.pick("网络缓冲与连接选项", "Network Buffer & Connection"),
+            locale.pick("传输模式与网络缓冲", "Streaming Mode & Buffer"),
             SS_NOPREFIX,
             0,
             SECTION_LABEL,
@@ -939,15 +961,20 @@ impl MainWindow {
             if locale.is_english() {
                 [36, 418, 224, 20]
             } else {
-                [36, 418, 160, 20]
+                [36, 418, 168, 20]
             },
         )?;
-        create(
+        let is_buffered = config.stream_mode == StreamMode::Buffered;
+        window.buffer_hint = create(
             w!("Static"),
-            locale.pick("手动范围 15–400 ms", "Manual range 15–400 ms"),
+            if is_buffered {
+                locale.pick("TCP 2s 缓冲模式", "TCP 2s buffered mode")
+            } else {
+                locale.pick("手动范围 15–400 ms", "Manual range 15–400 ms")
+            },
             SS_NOPREFIX | SS_RIGHT,
             0,
-            MUTED_LABEL,
+            BUFFER_HINT_LABEL,
             fonts.small,
             if locale.is_english() {
                 [314, 420, 170, 18]
@@ -955,15 +982,35 @@ impl MainWindow {
                 [334, 420, 150, 18]
             },
         )?;
+        window.mode_buffered_btn = make_button(
+            locale.pick("稳连模式 (2s 缓冲)", "Stable Mode (2s Buffer)"),
+            MODE_BUFFERED,
+            if is_buffered {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
+            [36, 442, 220, 30],
+        )?;
+        window.mode_realtime_btn = make_button(
+            locale.pick("低延迟模式 (实时)", "Low-Latency Mode (Realtime)"),
+            MODE_REALTIME,
+            if is_buffered {
+                ButtonKind::Secondary
+            } else {
+                ButtonKind::Primary
+            },
+            [264, 442, 220, 30],
+        )?;
         let auto = config.buffer_mode == BufferMode::Auto;
         window.auto_buffer = make_checkbox(
             locale.pick("自动调整", "Auto buffer"),
             AUTO_BUFFER,
             auto,
             if locale.is_english() {
-                [36, 448, 98, 24]
+                [36, 488, 98, 24]
             } else {
-                [36, 448, 96, 24]
+                [36, 488, 96, 24]
             },
         )?;
         create(
@@ -974,9 +1021,9 @@ impl MainWindow {
             MUTED_LABEL,
             fonts.body,
             if locale.is_english() {
-                [138, 451, 46, 20]
+                [138, 491, 46, 20]
             } else {
-                [140, 451, 46, 20]
+                [140, 491, 46, 20]
             },
         )?;
         window.buffer = create(
@@ -986,9 +1033,8 @@ impl MainWindow {
             0,
             BUFFER,
             fonts.body,
-            [194, 450, 62, 19],
+            [194, 490, 62, 19],
         )?;
-        unsafe { EnableWindow(window.buffer, (!auto).into()) };
         create(
             w!("Static"),
             "ms",
@@ -996,18 +1042,23 @@ impl MainWindow {
             0,
             MUTED_LABEL,
             fonts.body,
-            [270, 451, 28, 20],
+            [270, 491, 28, 20],
         )?;
-        make_button(
+        window.save_btn = make_button(
             locale.pick("保存缓冲", "Save Buffer"),
             SAVE,
             ButtonKind::TealSoft,
             if locale.is_english() {
-                [384, 444, 100, 30]
+                [384, 484, 100, 30]
             } else {
-                [388, 444, 96, 30]
+                [388, 484, 96, 30]
             },
         )?;
+        unsafe {
+            EnableWindow(window.auto_buffer, i32::from(!is_buffered));
+            EnableWindow(window.buffer, i32::from(!is_buffered && !auto));
+            EnableWindow(window.save_btn, i32::from(!is_buffered));
+        }
         window.buffer_status = create(
             w!("Static"),
             "",
@@ -1015,7 +1066,7 @@ impl MainWindow {
             0,
             BUFFER_STATUS_LABEL,
             fonts.small,
-            [36, 482, 448, 34],
+            [36, 522, 448, 34],
         )?;
         window.save_status = create(
             w!("Static"),
@@ -1024,16 +1075,16 @@ impl MainWindow {
             0,
             SAVE_FEEDBACK,
             fonts.small,
-            [36, 514, 448, 18],
+            [36, 554, 448, 18],
         )?;
         window.auto_connect = make_checkbox(
             locale.pick("启动时自动连接", "Auto-connect on launch"),
             AUTO_CONNECT,
             config.auto_connect,
             if locale.is_english() {
-                [36, 540, 188, 24]
+                [36, 580, 188, 24]
             } else {
-                [36, 540, 144, 24]
+                [36, 580, 144, 24]
             },
         )?;
         window.reconnect = make_checkbox(
@@ -1041,13 +1092,13 @@ impl MainWindow {
             RECONNECT,
             config.reconnect,
             if locale.is_english() {
-                [234, 540, 190, 24]
+                [234, 580, 190, 24]
             } else {
-                [196, 540, 136, 24]
+                [196, 580, 136, 24]
             },
         )?;
 
-        // Card 4: Dropout Diagnostics (y = 582..652)
+        // Card 4: Dropout Diagnostics (y = 622..692)
         create(
             w!("Static"),
             locale.pick("断音诊断", "Dropout Diagnostics"),
@@ -1056,9 +1107,9 @@ impl MainWindow {
             SECTION_LABEL,
             fonts.section,
             if locale.is_english() {
-                [36, 594, 176, 20]
+                [36, 634, 176, 20]
             } else {
-                [36, 594, 76, 20]
+                [36, 634, 76, 20]
             },
         )?;
         window.diag_note = create(
@@ -1072,9 +1123,9 @@ impl MainWindow {
             DIAG_NOTE_LABEL,
             fonts.small,
             if locale.is_english() {
-                [36, 618, 190, 18]
+                [36, 658, 190, 18]
             } else {
-                [36, 618, 196, 18]
+                [36, 658, 196, 18]
             },
         )?;
         window.mark_btn = make_button(
@@ -1082,9 +1133,9 @@ impl MainWindow {
             MARK_DROPOUT,
             ButtonKind::TealSoft,
             if locale.is_english() {
-                [232, 602, 94, 30]
+                [232, 642, 94, 30]
             } else {
-                [242, 602, 78, 30]
+                [242, 642, 78, 30]
             },
         )?;
         window.report_btn = make_button(
@@ -1092,9 +1143,9 @@ impl MainWindow {
             OPEN_SUMMARY,
             ButtonKind::Secondary,
             if locale.is_english() {
-                [332, 602, 74, 30]
+                [332, 642, 74, 30]
             } else {
-                [326, 602, 78, 30]
+                [326, 642, 78, 30]
             },
         )?;
         make_button(
@@ -1102,13 +1153,13 @@ impl MainWindow {
             OPEN_LOGS,
             ButtonKind::Secondary,
             if locale.is_english() {
-                [412, 602, 72, 30]
+                [412, 642, 72, 30]
             } else {
-                [410, 602, 74, 30]
+                [410, 642, 74, 30]
             },
         )?;
 
-        // Card 5: Update Notification Banner (y = 664..732, shown only when active)
+        // Card 5: Update Notification Banner (y = 704..772, shown only when active)
         window.update_title = create(
             w!("Static"),
             "",
@@ -1116,7 +1167,7 @@ impl MainWindow {
             0,
             UPDATE_TITLE_LABEL,
             fonts.section,
-            [42, 675, 224, 20],
+            [42, 715, 224, 20],
         )?;
         window.update_detail = create(
             w!("Static"),
@@ -1125,15 +1176,15 @@ impl MainWindow {
             0,
             UPDATE_DETAIL_LABEL,
             fonts.small,
-            [42, 697, 224, 24],
+            [42, 737, 224, 24],
         )?;
         window.update_primary_btn =
-            make_button("", UPDATE_PRIMARY, ButtonKind::Primary, [272, 683, 118, 30])?;
+            make_button("", UPDATE_PRIMARY, ButtonKind::Primary, [272, 723, 118, 30])?;
         window.update_release_btn = make_button(
             "",
             UPDATE_RELEASE,
             ButtonKind::Secondary,
-            [396, 683, 88, 30],
+            [396, 723, 88, 30],
         )?;
         unsafe {
             for control in [
@@ -1168,14 +1219,58 @@ impl MainWindow {
         unsafe { IsWindowVisible(self.hwnd) != 0 }
     }
 
+    pub fn sync_stream_mode(&self, config: &Config) {
+        let is_buffered = config.stream_mode == StreamMode::Buffered;
+        let manual = config.buffer_mode == BufferMode::Manual;
+        self.context.stream_mode.set(config.stream_mode);
+        self.context.manual_enabled.set(manual);
+        let locale = self.context.locale;
+        set_text(
+            self.buffer_hint,
+            if is_buffered {
+                locale.pick("TCP 2s 缓冲模式", "TCP 2s buffered mode")
+            } else {
+                locale.pick("手动范围 15–400 ms", "Manual range 15–400 ms")
+            },
+        );
+        set_button_kind(
+            self.mode_buffered_btn,
+            if is_buffered {
+                ButtonKind::Primary
+            } else {
+                ButtonKind::Secondary
+            },
+        );
+        set_button_kind(
+            self.mode_realtime_btn,
+            if is_buffered {
+                ButtonKind::Secondary
+            } else {
+                ButtonKind::Primary
+            },
+        );
+        unsafe {
+            EnableWindow(self.auto_buffer, i32::from(!is_buffered));
+            EnableWindow(self.buffer, i32::from(!is_buffered && manual));
+            EnableWindow(self.save_btn, i32::from(!is_buffered));
+            InvalidateRect(self.mode_buffered_btn, null(), 0);
+            InvalidateRect(self.mode_realtime_btn, null(), 0);
+            InvalidateRect(self.auto_buffer, null(), 0);
+            InvalidateRect(self.save_btn, null(), 0);
+            let frame = self.context.rect(186, 484, 78, 30);
+            InvalidateRect(self.hwnd, &frame, 0);
+        }
+    }
+
     pub fn sync_buffer(&self, config: &Config) {
+        let is_buffered = self.context.stream_mode.get() == StreamMode::Buffered;
         let manual = config.buffer_mode == BufferMode::Manual;
         self.context.manual_enabled.set(manual);
         unsafe {
             SendMessageW(self.auto_buffer, BM_SETCHECK, usize::from(!manual), 0);
             InvalidateRect(self.auto_buffer, null(), 0);
-            EnableWindow(self.buffer, i32::from(manual));
-            let frame = self.context.rect(186, 444, 78, 30);
+            EnableWindow(self.buffer, i32::from(!is_buffered && manual));
+            let frame = self.context.rect(186, 484, 78, 30);
             InvalidateRect(self.hwnd, &frame, 0);
         }
         self.restore_manual_value(config.buffer_ms);
@@ -1207,6 +1302,8 @@ impl MainWindow {
         match message.wParam {
             0 => Some(Action::Show),
             SAVE => Some(Action::SaveBuffer),
+            MODE_BUFFERED => Some(Action::SelectStreamMode(StreamMode::Buffered)),
+            MODE_REALTIME => Some(Action::SelectStreamMode(StreamMode::Realtime)),
             DISCONNECT => Some(Action::Disconnect),
             REFRESH_DEVICES => Some(Action::RefreshDevices),
             CONNECT_DEVICE => Some(Action::ConnectSelected),
@@ -1379,7 +1476,7 @@ impl MainWindow {
                     self.update_title,
                     null_mut(),
                     self.context.scale(42),
-                    self.context.scale(675),
+                    self.context.scale(715),
                     self.context.scale(text_w),
                     self.context.scale(20),
                     SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1388,7 +1485,7 @@ impl MainWindow {
                     self.update_detail,
                     null_mut(),
                     self.context.scale(42),
-                    self.context.scale(697),
+                    self.context.scale(737),
                     self.context.scale(text_w),
                     self.context.scale(24),
                     SWP_NOZORDER | SWP_NOACTIVATE,
@@ -1558,6 +1655,14 @@ fn install_owner_button(hwnd: HWND, kind: ButtonKind) {
             Ordering::Relaxed,
             Ordering::Relaxed,
         );
+    }
+}
+
+fn set_button_kind(hwnd: HWND, kind: ButtonKind) {
+    unsafe {
+        let data = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as usize;
+        let hover = data & 0x100;
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, ((kind as usize) | hover) as isize);
     }
 }
 
@@ -1933,7 +2038,9 @@ unsafe extern "system" fn window_proc(
             if (wparam >> 16) == BN_CLICKED as usize
                 && matches!(
                     wparam & 0xffff,
-                    SAVE | DISCONNECT
+                    SAVE | MODE_BUFFERED
+                        | MODE_REALTIME
+                        | DISCONNECT
                         | REFRESH_DEVICES
                         | CONNECT_DEVICE
                         | MARK_DROPOUT
@@ -1958,11 +2065,16 @@ unsafe extern "system" fn window_proc(
         WM_COMMAND if (wparam >> 16) == BN_CLICKED as usize && wparam & 0xffff == AUTO_BUFFER => {
             unsafe {
                 let automatic = SendMessageW(lparam as HWND, BM_GETCHECK, 0, 0) != 0;
-                EnableWindow(GetDlgItem(hwnd, BUFFER as i32), (!automatic).into());
+                let is_buffered = window_context(hwnd)
+                    .is_some_and(|context| context.stream_mode.get() == StreamMode::Buffered);
+                EnableWindow(
+                    GetDlgItem(hwnd, BUFFER as i32),
+                    (!is_buffered && !automatic).into(),
+                );
                 SetWindowTextW(GetDlgItem(hwnd, SAVE_FEEDBACK as i32), w!(""));
                 if let Some(context) = window_context(hwnd) {
                     context.manual_enabled.set(!automatic);
-                    let frame = context.rect(186, 444, 78, 30);
+                    let frame = context.rect(186, 484, 78, 30);
                     InvalidateRect(hwnd, &frame, 0);
                 }
             }
@@ -2011,42 +2123,17 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
 
     unsafe {
         SetBkMode(mem_dc, TRANSPARENT as i32);
-        let old_font = SelectObject(mem_dc, ctx.fonts.title);
-        SetTextColor(mem_dc, TEXT_PRIMARY);
-        let mut title_rc = ctx.rect(68, 15, 250, 23);
-        let title = wide("HomePod SoundBridge");
-        DrawTextW(
-            mem_dc,
-            title.as_ptr(),
-            -1,
-            &mut title_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
+        let old_font = SelectObject(mem_dc, ctx.fonts.badge);
 
-        SelectObject(mem_dc, ctx.fonts.small);
-        SetTextColor(mem_dc, TEXT_MUTED);
-        let mut sub_rc = ctx.rect(68, 39, 250, 18);
-        let sub = wide(ctx.locale.pick(
-            "Windows 系统音频 · AirPlay 2",
-            "Windows System Audio · AirPlay 2",
-        ));
-        DrawTextW(
-            mem_dc,
-            sub.as_ptr(),
-            -1,
-            &mut sub_rc,
-            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-
-        // Top-right live status pill.
+        // Measure and draw top-right live status pill first so the brand header
+        // never collides with it at any DPI or locale.
         let (accent, pill_text_color, pill_bg, pill_border) = ctx.tone.get().colors();
         let pill_text = ctx.header_pill.borrow();
-        SelectObject(mem_dc, ctx.fonts.badge);
         let pill_wide = wide(&pill_text);
         let mut text_size = SIZE::default();
         let text_len = pill_wide.len().saturating_sub(1) as i32;
         GetTextExtentPoint32W(mem_dc, pill_wide.as_ptr(), text_len, &mut text_size);
-        let pill_w_px = (text_size.cx + ctx.scale(38)).clamp(ctx.scale(104), ctx.scale(196));
+        let pill_w_px = (text_size.cx + ctx.scale(38)).clamp(ctx.scale(84), ctx.scale(196));
         let pill_right = ctx.scale(WINDOW_W - 20);
         let pill_rc = RECT {
             left: pill_right - pill_w_px,
@@ -2075,6 +2162,43 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
             &mut label_rc,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
         );
+
+        let header_left = ctx.scale(68);
+        let header_right = (pill_rc.left - ctx.scale(10)).max(header_left);
+
+        SelectObject(mem_dc, ctx.fonts.title);
+        SetTextColor(mem_dc, TEXT_PRIMARY);
+        let mut title_rc = RECT {
+            left: header_left,
+            top: ctx.scale(15),
+            right: header_right,
+            bottom: ctx.scale(15 + 23),
+        };
+        let title = wide("HomePod SoundBridge");
+        DrawTextW(
+            mem_dc,
+            title.as_ptr(),
+            -1,
+            &mut title_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
+
+        SelectObject(mem_dc, ctx.fonts.small);
+        SetTextColor(mem_dc, TEXT_MUTED);
+        let mut sub_rc = RECT {
+            left: header_left,
+            top: ctx.scale(39),
+            right: header_right,
+            bottom: ctx.scale(39 + 18),
+        };
+        let sub = wide(&header_subtitle(ctx.locale));
+        DrawTextW(
+            mem_dc,
+            sub.as_ptr(),
+            -1,
+            &mut sub_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
         SelectObject(mem_dc, old_font);
     }
 
@@ -2082,13 +2206,13 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
     let card_radius = ctx.scale(12);
     let card1 = ctx.rect(20, 72, 480, 112);
     let card2 = ctx.rect(20, 196, 480, 198);
-    let card3 = ctx.rect(20, 406, 480, 164);
-    let card4 = ctx.rect(20, 582, 480, 70);
+    let card3 = ctx.rect(20, 406, 480, 204);
+    let card4 = ctx.rect(20, 622, 480, 70);
     for card in [card1, card2, card3, card4] {
         unsafe { fill_round_rect(mem_dc, card, card_radius, BG_CARD, Some(BORDER_CARD)) };
     }
     if ctx.update_banner_visible.get() {
-        let banner = ctx.rect(20, 664, 480, 68);
+        let banner = ctx.rect(20, 704, 480, 68);
         let (bg, border, stripe_color) = if ctx.update_banner_error.get() {
             (ROSE_BG, ROSE_BORDER, ROSE_ACCENT)
         } else {
@@ -2096,7 +2220,7 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
         };
         unsafe {
             fill_round_rect(mem_dc, banner, card_radius, bg, Some(border));
-            let stripe = ctx.rect(28, 676, 4, 44);
+            let stripe = ctx.rect(28, 716, 4, 44);
             fill_round_rect(mem_dc, stripe, ctx.scale(2), stripe_color, None);
         }
     }
@@ -2123,7 +2247,7 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
 
     // Card 3 rounded manual buffer input box & subtle horizontal divider.
     let manual = ctx.context_manual();
-    let input_frame = ctx.rect(186, 444, 78, 30);
+    let input_frame = ctx.rect(186, 484, 78, 30);
     unsafe {
         fill_round_rect(
             mem_dc,
@@ -2133,7 +2257,7 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
             Some(if manual { BORDER_INPUT } else { BORDER_CARD }),
         );
     }
-    let divider_rc = ctx.rect(36, 534, 448, 1);
+    let divider_rc = ctx.rect(36, 574, 448, 1);
     let div_brush = unsafe { CreateSolidBrush(DIVIDER) };
     unsafe {
         FillRect(mem_dc, &divider_rc, div_brush);
@@ -2150,7 +2274,7 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
 
 impl WindowContext {
     fn context_manual(&self) -> bool {
-        self.manual_enabled.get()
+        self.stream_mode.get() == StreamMode::Realtime && self.manual_enabled.get()
     }
 }
 
