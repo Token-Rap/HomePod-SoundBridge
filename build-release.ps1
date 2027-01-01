@@ -32,7 +32,7 @@ try {
         }
     }
     $notices | Set-Content -LiteralPath (Join-Path $destination 'DEPENDENCY-LICENSES.txt') -Encoding UTF8
-    Copy-Item -LiteralPath @('LICENSE', 'THIRD-PARTY-NOTICES.md', 'README.md') -Destination $destination
+    Copy-Item -LiteralPath @('LICENSE', 'THIRD-PARTY-NOTICES.md', 'README.md', 'README.zh-CN.md') -Destination $destination
     Copy-Item -LiteralPath 'licenses' -Destination $destination -Recurse -Force
     Copy-Item -LiteralPath "target/$targetTriple/release/homepod-cast-rust.exe" -Destination $destination
     Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $destination 'homepod-cast-rust.exe')

@@ -17,6 +17,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
+use crate::locale::{Language, Locale};
 use crate::state::{BUFFER_MS, BufferMode, Config};
 
 const CLASS: windows_sys::core::PCWSTR = w!("HomePodCastRust.MainWindow");
@@ -27,11 +28,21 @@ const DISCONNECT: usize = 102;
 const BUFFER: usize = 103;
 const SAVE_FEEDBACK: usize = 104;
 const AUTO_BUFFER: usize = 105;
+const LANGUAGE: usize = 106;
+const LANGUAGE_LABEL: usize = 107;
+const BUFFER_LABEL: usize = 108;
+const MANUAL_LABEL: usize = 109;
+const LANGUAGES: [Language; 3] = [
+    Language::System,
+    Language::English,
+    Language::SimplifiedChinese,
+];
 
 pub enum Action {
     SaveBuffer,
     Disconnect,
     Show,
+    SetLanguage(Language),
 }
 
 pub fn show_existing(root: &Path) -> bool {
@@ -94,7 +105,7 @@ pub struct MainWindow {
 }
 
 impl MainWindow {
-    pub fn new(root: &Path, config: &Config) -> Result<Self> {
+    pub fn new(root: &Path, config: &Config, locale: Locale) -> Result<Self> {
         let activation = activation_message(root)?;
         let dpi = unsafe { GetDpiForSystem() };
         let scale = |px: i32| px * dpi as i32 / 96;
@@ -115,7 +126,7 @@ impl MainWindow {
             left: 0,
             top: 0,
             right: scale(440),
-            bottom: scale(350),
+            bottom: scale(411),
         };
         unsafe { AdjustWindowRectExForDpi(&mut rect, STYLE, 0, WS_EX_CONTROLPARENT, dpi) };
         let hwnd = unsafe {
@@ -200,10 +211,17 @@ impl MainWindow {
         window.target = label("", SS_ENDELLIPSIS, [24, 22, 392, 22])?;
         window.status = label("", 0, [24, 53, 292, 22])?;
         window.detail = label("", 0, [24, 83, 392, 56])?;
-        label("网络缓冲", 0, [24, 154, 392, 22])?;
+        control(
+            w!("Static"),
+            "",
+            SS_NOPREFIX,
+            0,
+            BUFFER_LABEL,
+            [24, 154, 392, 22],
+        )?;
         window.auto_buffer = control(
             w!("Button"),
-            "自动调整",
+            "",
             WS_TABSTOP | BS_AUTOCHECKBOX as u32,
             0,
             AUTO_BUFFER,
@@ -211,28 +229,28 @@ impl MainWindow {
         )?;
         let auto = config.buffer_mode == BufferMode::Auto;
         unsafe { SendMessageW(window.auto_buffer, BM_SETCHECK, usize::from(auto), 0) };
-        label("手动值", 0, [24, 222, 56, 22])?;
+        control(
+            w!("Static"),
+            "",
+            SS_NOPREFIX,
+            0,
+            MANUAL_LABEL,
+            [24, 222, 92, 22],
+        )?;
         window.buffer = control(
             w!("Edit"),
             &config.buffer_ms.to_string(),
             WS_TABSTOP | ES_NUMBER as u32 | ES_AUTOHSCROLL as u32,
             WS_EX_CLIENTEDGE,
             BUFFER,
-            [82, 217, 80, 27],
+            [118, 217, 80, 27],
         )?;
         unsafe { EnableWindow(window.buffer, (!auto).into()) };
-        label("ms", 0, [170, 222, 32, 22])?;
-        control(
-            w!("Button"),
-            "保存缓冲",
-            WS_TABSTOP,
-            0,
-            SAVE,
-            [218, 217, 100, 28],
-        )?;
+        label("ms", 0, [206, 222, 32, 22])?;
+        control(w!("Button"), "", WS_TABSTOP, 0, SAVE, [252, 217, 126, 28])?;
         window.disconnect = control(
             w!("Button"),
-            "断开",
+            "",
             WS_TABSTOP,
             0,
             DISCONNECT,
@@ -247,7 +265,49 @@ impl MainWindow {
             SAVE_FEEDBACK,
             [24, 313, 392, 28],
         )?;
+        control(
+            w!("Static"),
+            "",
+            SS_NOPREFIX,
+            0,
+            LANGUAGE_LABEL,
+            [24, 360, 92, 22],
+        )?;
+        control(
+            w!("ComboBox"),
+            "",
+            WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32 | CBS_HASSTRINGS as u32,
+            0,
+            LANGUAGE,
+            [118, 355, 260, 140],
+        )?;
+        window.set_language(locale, config.language);
         Ok(window)
+    }
+
+    pub fn set_language(&self, locale: Locale, language: Language) {
+        for (id, text) in [
+            (BUFFER_LABEL, locale.text("Network buffer", "网络缓冲")),
+            (AUTO_BUFFER, locale.text("Adjust automatically", "自动调整")),
+            (MANUAL_LABEL, locale.text("Manual value", "手动值")),
+            (SAVE, locale.text("Save buffer", "保存缓冲")),
+            (DISCONNECT, locale.text("Disconnect", "断开")),
+            (LANGUAGE_LABEL, locale.text("Language", "语言")),
+        ] {
+            set_text(unsafe { GetDlgItem(self.hwnd, id as i32) }, text);
+        }
+        let combo = unsafe { GetDlgItem(self.hwnd, LANGUAGE as i32) };
+        unsafe { SendMessageW(combo, CB_RESETCONTENT, 0, 0) };
+        for label in [
+            locale.text("Follow Windows", "跟随系统"),
+            "English",
+            "简体中文",
+        ] {
+            unsafe { SendMessageW(combo, CB_ADDSTRING, 0, wide(label).as_ptr() as isize) };
+        }
+        let index = LANGUAGES.iter().position(|&item| item == language).unwrap();
+        unsafe { SendMessageW(combo, CB_SETCURSEL, index, 0) };
+        self.save_feedback("");
     }
 
     pub fn show(&self) {
@@ -265,6 +325,14 @@ impl MainWindow {
             0 => Some(Action::Show),
             SAVE => Some(Action::SaveBuffer),
             DISCONNECT => Some(Action::Disconnect),
+            LANGUAGE => {
+                let combo = unsafe { GetDlgItem(self.hwnd, LANGUAGE as i32) };
+                let index = unsafe { SendMessageW(combo, CB_GETCURSEL, 0, 0) };
+                LANGUAGES
+                    .get(index as usize)
+                    .copied()
+                    .map(Action::SetLanguage)
+            }
             _ => None,
         }
     }
@@ -275,13 +343,15 @@ impl MainWindow {
 
     pub fn render(
         &self,
+        locale: Locale,
         target: &str,
         status: &str,
         detail: &str,
         can_disconnect: bool,
         buffer_status: &str,
     ) {
-        set_text(self.target, &format!("当前目标  {target}"));
+        let target_label = locale.text("Current target", "当前目标");
+        set_text(self.target, &format!("{target_label}  {target}"));
         set_text(self.status, status);
         set_text(self.detail, detail);
         unsafe { EnableWindow(self.disconnect, can_disconnect.into()) };
@@ -314,6 +384,21 @@ impl MainWindow {
 
     pub fn save_feedback(&self, text: &str) {
         set_text(self.save_status, text);
+    }
+
+    pub fn language_save_failed(&self, locale: Locale) {
+        let message = wide(locale.text(
+            "Could not save the language setting. See the diagnostic log and try again.",
+            "无法保存语言设置。请查看诊断日志后重试。",
+        ));
+        unsafe {
+            MessageBoxW(
+                self.hwnd,
+                message.as_ptr(),
+                w!("HomePod Cast Rust"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
     }
 }
 
@@ -349,6 +434,15 @@ unsafe extern "system" fn window_proc(
         {
             // Queue the action so the tray loop owns all config and connection changes.
             unsafe { PostMessageW(hwnd, ACTION, wparam & 0xffff, 0) };
+            0
+        }
+        WM_COMMAND if wparam & 0xffff == LANGUAGE => {
+            let notification = (wparam >> 16) as u32;
+            let dropped = unsafe { SendMessageW(lparam as HWND, CB_GETDROPPEDSTATE, 0, 0) } != 0;
+            // Commit the open list only when accepted, and allow arrow keys in the closed control.
+            if notification == CBN_SELENDOK || (notification == CBN_SELCHANGE && !dropped) {
+                unsafe { PostMessageW(hwnd, ACTION, LANGUAGE, 0) };
+            }
             0
         }
         WM_COMMAND if (wparam >> 16) == BN_CLICKED as usize && wparam & 0xffff == AUTO_BUFFER => {

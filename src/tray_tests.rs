@@ -10,6 +10,8 @@ use windows_sys::w;
 
 use crate::stream::mock::{mock_device, serve_cast};
 
+static NATIVE_UI: Mutex<()> = Mutex::new(());
+
 fn wait_for(description: &str, mut ready: impl FnMut() -> bool) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !ready() {
@@ -52,17 +54,19 @@ fn save_buffer(window: HWND, text: &str) -> Result<()> {
     click(window, w!("保存缓冲"))
 }
 
-fn run_case(
+fn run_case_with_locale(
     root: &Path,
     show: bool,
     scan: Scan,
+    detect: impl Fn() -> Locale + Send + 'static,
     verify: impl FnOnce(HWND) -> Result<()>,
 ) -> Result<()> {
+    let _ui = NATIVE_UI.lock().unwrap_or_else(|error| error.into_inner());
     let root = root.to_owned();
     let app = thread::spawn(move || -> Result<()> {
         let state = State::start(root, "tray-ui-test")?;
         let config = state.load_config()?;
-        let result = run_with_scan(&state, config, show, scan);
+        let result = run_with_scan(&state, config, show, scan, &mut Locale::default(), detect);
         state.finish(&result);
         result
     });
@@ -78,7 +82,9 @@ fn run_case(
             }
             let mut pid = 0;
             unsafe { GetWindowThreadProcessId(window, &mut pid) };
-            if pid == std::process::id() && has_text(window, "当前目标") {
+            if pid == std::process::id()
+                && (has_text(window, "当前目标") || has_text(window, "Current target"))
+            {
                 return true;
             }
         }
@@ -88,6 +94,15 @@ fn run_case(
     unsafe { PostThreadMessageW(thread, WM_QUIT, 0, 0) };
     app.join().expect("tray thread panicked")?;
     result
+}
+
+fn run_case(
+    root: &Path,
+    show: bool,
+    scan: Scan,
+    verify: impl FnOnce(HWND) -> Result<()>,
+) -> Result<()> {
+    run_case_with_locale(root, show, scan, || Locale::Chinese, verify)
 }
 
 #[test]
@@ -142,6 +157,16 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
             has_text(window, "已连接")
                 && has_text(window, "Loopback receiver")
                 && has_text(window, "当前会话 · 自动缓冲")
+        })?;
+        choose_language(window, 1)?;
+        wait_for("active session status updates in English", || {
+            has_text(window, "Connected · Sending audio")
+                && has_text(window, "Loopback receiver")
+                && has_text(window, "Current session · automatic buffer")
+        })?;
+        choose_language(window, 0)?;
+        wait_for("active session status returns to Chinese", || {
+            has_text(window, "已连接") && has_text(window, "当前会话 · 自动缓冲")
         })?;
 
         click(window, w!("自动调整"))?;
@@ -248,6 +273,114 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
                 && has_text(window, "195 ms")
         })
     })?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+fn choose_language(window: HWND, index: usize) -> Result<()> {
+    let combo = unsafe { FindWindowExW(window, null_mut(), w!("ComboBox"), null()) };
+    ensure!(!combo.is_null(), "find language selector");
+    ensure!(
+        unsafe { SendMessageW(combo, CB_SETCURSEL, index, 0) } == index as isize,
+        "select language"
+    );
+    let id = unsafe { GetDlgCtrlID(combo) } as usize;
+    let command = ((CBN_SELENDOK as usize) << 16) | id;
+    unsafe { SendMessageW(window, WM_COMMAND, command, combo as isize) };
+    Ok(())
+}
+
+#[test]
+fn native_language_selector_updates_and_persists_the_preference() -> Result<()> {
+    use crate::locale::Language;
+
+    let root = std::env::temp_dir().join(format!("homepod-language-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&root)?;
+    let path = root.join("config.json");
+    let legacy = r#"{"target":"saved-device","reconnect":false,"buffer_mode":"manual","buffer_ms":75,"sender_id":"78c4575c-e4e3-4e67-a784-1029301e1648"}"#;
+    fs::write(&path, legacy)?;
+    let scan: Scan = Arc::new(|| Ok(Vec::new()));
+    let expect_preference = |expected| -> Result<()> {
+        let saved: Config = serde_json::from_slice(&fs::read(&path)?)?;
+        ensure!(saved.language == expected);
+        ensure!(
+            saved.target.as_deref() == Some("saved-device")
+                && !saved.auto_connect
+                && !saved.reconnect
+                && saved.buffer_mode == BufferMode::Manual
+                && saved.buffer_ms == 75
+                && saved.sender_id.to_string() == "78c4575c-e4e3-4e67-a784-1029301e1648",
+            "language save changed existing settings"
+        );
+        Ok(())
+    };
+    run_case_with_locale(
+        &root,
+        true,
+        scan.clone(),
+        || Locale::Chinese,
+        |window| {
+            ensure!(fs::read_to_string(&path)? == legacy);
+            expect_preference(Language::System)?;
+            ensure!(has_text(window, "当前目标  saved-device"));
+            choose_language(window, 1)?;
+            wait_for("English preference refreshed immediately", || {
+                has_text(window, "Current target  saved-device")
+                    && has_text(window, "Network buffer")
+                    && has_text(window, "No HomePods found")
+                    && has_text(window, "Next connection: manual buffer 75 ms")
+            })?;
+            expect_preference(Language::English)
+        },
+    )?;
+    let detected = Arc::new(AtomicBool::new(true));
+    let system = detected.clone();
+    run_case_with_locale(
+        &root,
+        true,
+        scan.clone(),
+        move || {
+            if system.load(Ordering::Relaxed) {
+                Locale::Chinese
+            } else {
+                Locale::English
+            }
+        },
+        |window| {
+            ensure!(has_text(window, "Current target"));
+            choose_language(window, 0)?;
+            wait_for("follow Windows detects Chinese again", || {
+                has_text(window, "当前目标") && has_text(window, "下次连接使用手动缓冲 75 ms")
+            })?;
+            expect_preference(Language::System)?;
+            detected.store(false, Ordering::Relaxed);
+            choose_language(window, 1)?;
+            wait_for("explicit English is active", || {
+                has_text(window, "Current target")
+            })?;
+            choose_language(window, 0)?;
+            wait_for(
+                "reselecting follow Windows detects the changed language",
+                || expect_preference(Language::System).is_ok(),
+            )?;
+            ensure!(has_text(window, "Current target"));
+            choose_language(window, 2)?;
+            wait_for("explicit Chinese overrides English", || {
+                has_text(window, "当前目标")
+            })?;
+            expect_preference(Language::SimplifiedChinese)
+        },
+    )?;
+    run_case_with_locale(
+        &root,
+        true,
+        scan,
+        || Locale::English,
+        |window| {
+            ensure!(has_text(window, "当前目标  saved-device"));
+            expect_preference(Language::SimplifiedChinese)
+        },
+    )?;
     fs::remove_dir_all(root)?;
     Ok(())
 }

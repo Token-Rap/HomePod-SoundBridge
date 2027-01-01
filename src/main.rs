@@ -4,6 +4,7 @@ mod adaptive;
 mod capture;
 mod channel;
 mod discovery;
+mod locale;
 mod pairing;
 mod state;
 mod stream;
@@ -24,7 +25,8 @@ use zeroize::Zeroizing;
 
 use crate::channel::Channel;
 use crate::discovery::Device;
-use crate::state::State;
+use crate::locale::Locale;
+use crate::state::{Config, State};
 use crate::stream::Source;
 
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
@@ -58,10 +60,11 @@ fn main() {
             AttachConsole(ATTACH_PARENT_PROCESS);
         }
     }
-    if let Err(error) = entry(&mut arguments) {
+    let mut locale = None;
+    if let Err(error) = entry(&mut arguments, &mut locale) {
         let message = format!("{error:#}");
         if gui {
-            tray::show_error(&message);
+            tray::show_error(locale.unwrap_or_else(Locale::system), &message);
         } else {
             eprintln!("{message}");
         }
@@ -69,7 +72,7 @@ fn main() {
     }
 }
 
-fn entry(arguments: &mut Vec<std::ffi::OsString>) -> Result<()> {
+fn entry(arguments: &mut Vec<std::ffi::OsString>, locale: &mut Option<Locale>) -> Result<()> {
     let mut data_dir = None;
     if arguments.first().is_some_and(|arg| arg == "--data-dir") {
         ensure!(arguments.len() >= 2, "--data-dir requires a path");
@@ -154,15 +157,23 @@ fn entry(arguments: &mut Vec<std::ffi::OsString>) -> Result<()> {
         }
         Err(error) => return Err(error),
     };
-    let result = run_command(&state, &args);
+    let result = state
+        .load_config()
+        .and_then(|config| match args.as_slice() {
+            [] | ["tray"] => tray::run(
+                &state,
+                config,
+                args.is_empty(),
+                locale.insert(Locale::default()),
+            ),
+            _ => run_command(&state, &args, config),
+        });
     state.finish(&result);
     result
 }
 
-fn run_command(state: &State, args: &[&str]) -> Result<()> {
-    let config = state.load_config()?;
+fn run_command(state: &State, args: &[&str], config: Config) -> Result<()> {
     match args {
-        [] | ["tray"] => tray::run(state, config, args.is_empty()),
         ["capture-check"] => {
             let capture = capture::Capture::start(&state.log)?;
             let until = Instant::now() + Duration::from_secs(3);
