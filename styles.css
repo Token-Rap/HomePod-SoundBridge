@@ -68,7 +68,36 @@ code { overflow-wrap: anywhere; font-size: .92em; }
 .site-nav { display: flex; flex-wrap: wrap; gap: 8px 30px; font-size: 14px; font-weight: 650; }
 .site-nav a { display: inline-flex; align-items: center; min-height: 44px; text-decoration: none; }
 .site-nav a:hover, .text-link:hover { text-decoration: underline; }
-.header-download { justify-self: end; }
+.header-actions {
+  display: flex;
+  align-items: center;
+  justify-self: end;
+  gap: 12px;
+}
+.header-download { white-space: nowrap; }
+.language-nav {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  font-size: 14px;
+  font-weight: 650;
+}
+.language-nav a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  padding: 4px 8px;
+  border-radius: 9px;
+  white-space: nowrap;
+  text-decoration: none;
+}
+.language-nav a[hidden] { display: none; }
+.language-nav a[aria-current], .language-nav a:hover {
+  color: var(--accent-dark);
+  background: #eee6f5;
+  text-decoration: underline;
+}
 
 .button {
   display: inline-flex;
@@ -255,6 +284,11 @@ h2 { font-size: clamp(29px, 3.15vw, 45px); letter-spacing: -.045em; }
 
 @media (max-width: 900px) {
   .wrap { width: calc(100% - 48px); }
+  .header-inner { grid-template-columns: minmax(0, 1fr) auto; gap: 0 12px; padding-top: 10px; }
+  .header-actions { display: contents; }
+  .header-download { grid-row: 1; grid-column: 2; }
+  .site-nav { grid-column: 1 / -1; grid-row: 2; gap: 2px 22px; padding-top: 2px; }
+  .language-nav { grid-column: 1 / -1; grid-row: 3; margin-bottom: 8px; }
   .hero { gap: 26px; padding-block: 45px; }
   .requirements-inner div { padding: 14px; }
   .section { padding-block: 56px; }
@@ -262,9 +296,6 @@ h2 { font-size: clamp(29px, 3.15vw, 45px); letter-spacing: -.045em; }
 
 @media (max-width: 680px) {
   .wrap { width: calc(100% - 36px); }
-  .header-inner { grid-template-columns: 1fr auto; gap: 0 12px; padding-top: 10px; }
-  .header-download { grid-row: 1; grid-column: 2; }
-  .site-nav { grid-column: 1 / -1; gap: 2px 22px; padding-top: 2px; }
   .hero { grid-template-columns: 1fr; gap: 24px; padding-block: 34px 26px; }
   h1 { font-size: clamp(34px, 8vw, 51px); margin-block: 12px 14px; }
   .actions { margin-top: 18px; }
@@ -280,7 +311,13 @@ h2 { font-size: clamp(29px, 3.15vw, 45px); letter-spacing: -.045em; }
   .download-panel, .site-footer { align-items: flex-start; flex-direction: column; }
 }
 
+@media (max-width: 380px) {
+  .header-inner .brand { gap: 7px; font-size: 19px; }
+  .header-download { gap: 8px; padding-inline: 9px; }
+}
+
 @media (forced-colors: active) {
   .brand-mark, .button { border: 1px solid ButtonText; }
+  .language-nav a[aria-current] { outline: 1px solid LinkText; outline-offset: -1px; }
   .brand-mark i, .wave i, .signal-dot { background: CanvasText; forced-color-adjust: none; }
 }

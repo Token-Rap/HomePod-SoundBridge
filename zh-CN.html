@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="用 HomePod SoundBridge 将 Windows 系统声音通过 AirPlay 2 发送到同一局域网内的一台 HomePod。">
+  <meta name="theme-color" content="#fbf8f4">
+  <title>HomePod SoundBridge · 把电脑的声音送到 HomePod</title>
+  <script src="language.js"></script>
+  <link rel="icon" href="assets/icon.png" type="image/png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a class="skip-link" href="#main">跳到正文</a>
+  <header class="site-header" id="top">
+    <div class="wrap header-inner">
+      <a class="brand" href="#top" aria-label="SoundBridge 首页">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span>SoundBridge<span class="brand-point">.</span></span>
+      </a>
+      <nav class="site-nav" aria-label="主导航">
+        <a href="#modes">串流模式</a>
+        <a href="#start">快速上手</a>
+        <a href="#faq">常见问题</a>
+      </nav>
+      <div class="header-actions">
+        <a class="button button-small button-outline header-download" href="#download">获取下载 <span aria-hidden="true">↓</span></a>
+        <nav class="language-nav" aria-label="网站语言">
+          <a href="index.html?lang=en" lang="en" hreflang="en">English</a>
+          <a href="zh-CN.html?lang=zh-CN" lang="zh-CN" hreflang="zh-CN" aria-current="page">简体中文</a>
+          <a href="zh-CN.html?lang=auto" aria-label="跟随浏览器语言" data-language-auto hidden>自动</a>
+        </nav>
+      </div>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1">
+    <section class="hero wrap" aria-labelledby="hero-title">
+      <div class="hero-copy">
+        <p class="eyebrow"><span class="signal-dot"></span> HomePod SoundBridge</p>
+        <h1 id="hero-title">把电脑的声音<br>送到 <span>HomePod</span></h1>
+        <p class="hero-description">让 Windows 的系统声音通过 AirPlay 2 在 HomePod 上播放。音乐、视频和其他系统声音，选好音箱就能开始。</p>
+        <div class="actions">
+          <a class="button button-primary" href="https://github.com/Token-Rap/HomePod-SoundBridge/releases/latest/download/HomePod-SoundBridge-windows-x64.zip">下载 Windows 版 <span aria-hidden="true">↓</span></a>
+          <a class="text-link" href="https://github.com/Token-Rap/HomePod-SoundBridge">查看源码 <span aria-hidden="true">↗</span></a>
+        </div>
+        <p class="hero-note">Windows 10 2004 或更新版本（x64）<span aria-hidden="true"> · </span><span>MIT 开源</span></p>
+      </div>
+      <figure class="hero-figure">
+        <img src="assets/listening-room.webp" width="1536" height="1024" alt="紫红色光线下，笔记本电脑与织物音箱并置的概念图">
+        <figcaption>
+          <span>Windows</span><span class="signal-line" aria-hidden="true"></span><span>AirPlay 2</span><span class="signal-line" aria-hidden="true"></span><span>HomePod</span>
+        </figcaption>
+      </figure>
+    </section>
+
+    <section class="requirements" aria-label="使用条件">
+      <div class="wrap requirements-inner">
+        <div><strong>系统</strong><span>Windows 10 / 11 · x64</span></div>
+        <div><strong>网络</strong><span>同一 IPv4 局域网</span></div>
+        <div><strong>接收设备</strong><span>单台 HomePod 或 HomePod mini</span></div>
+      </div>
+    </section>
+
+    <section class="wrap section" id="modes" aria-labelledby="modes-title">
+      <div class="section-heading">
+        <h2 id="modes-title">两种模式，按场景切换</h2>
+        <p>在主窗口或系统托盘切换。播放中切换模式会重新连接。</p>
+      </div>
+      <div class="mode-grid">
+        <article class="mode mode-stable">
+          <div class="mode-top">
+            <p class="mode-protocol">AirPlay 2 · TCP</p>
+            <div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          </div>
+          <h3>稳定模式</h3>
+          <p class="mode-stat">约 2 秒<span>接收端缓冲余量</span></p>
+          <p>适合听音乐或应对 Wi-Fi 波动。通过有缓冲的 AirPlay 2 音频传输发送无损 ALAC。</p>
+        </article>
+        <article class="mode mode-realtime">
+          <div class="mode-top">
+            <p class="mode-protocol">AirPlay 2 · UDP</p>
+            <div class="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+          </div>
+          <h3>低延迟模式</h3>
+          <p class="mode-stat">15–400 ms<span>手动网络缓冲范围</span></p>
+          <p>适合希望尽量缩短音画差的场景。自动缓冲从 60 ms 起步，实际播放延迟还取决于网络和接收设备。</p>
+        </article>
+      </div>
+      <p class="section-note">应用可驻留系统托盘，支持启动时自动连接、断线重连，以及保存在本机的断流诊断。</p>
+    </section>
+
+    <section class="getting-started" id="start" aria-labelledby="start-title">
+      <div class="wrap section">
+        <div class="section-heading">
+          <h2 id="start-title">三步开始播放</h2>
+          <p>先让电脑和 HomePod 接入同一局域网。</p>
+        </div>
+        <ol class="steps" role="list">
+          <li>
+            <span class="step-number" aria-hidden="true">01</span>
+            <h3>下载压缩包</h3>
+            <p>从 <a href="https://github.com/Token-Rap/HomePod-SoundBridge/releases/latest">GitHub 发布页</a> 获取 Windows x64 ZIP。可用同页的 SHA-256 校验文件核对下载。</p>
+          </li>
+          <li>
+            <span class="step-number" aria-hidden="true">02</span>
+            <h3>解压并打开</h3>
+            <p>双击 <code>HomePodSoundBridge.exe</code>。主窗口打开后会自动发现局域网内的音箱。</p>
+          </li>
+          <li>
+            <span class="step-number" aria-hidden="true">03</span>
+            <h3>选中音箱，点击连接</h3>
+            <p>从「发现的设备」选择一台 HomePod，再点击「连接」。关闭窗口后，可以从系统托盘重新打开。</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="wrap section faq-section" id="faq" aria-labelledby="faq-title">
+      <div class="section-heading">
+        <h2 id="faq-title">常见问题</h2>
+        <p>关于设备发现、配对和播放。</p>
+      </div>
+      <div class="faq-list">
+        <details>
+          <summary>为什么找不到 HomePod？</summary>
+          <p>确认电脑与 HomePod 在同一个 IPv4 局域网，且设备之间可以互相访问，再点击主窗口的「刷新」。如果音箱正被占用，等当前播放结束后再试。</p>
+        </details>
+        <details>
+          <summary>HomePod 要求输入 PIN 怎么办？</summary>
+          <p>先退出托盘程序，再在解压目录的 PowerShell 中运行 <code>.\HomePodSoundBridge.exe pair "接收器名称"</code>，按提示输入音箱提供的 PIN。Apple 账号访问和扬声器共享密码目前不受支持。<a href="https://github.com/Token-Rap/HomePod-SoundBridge#receiver-checks--pairing">查看配对说明</a>。</p>
+        </details>
+        <details>
+          <summary>电脑还会出声吗？能远程调音量吗？</summary>
+          <p>Windows 仍通过默认播放设备输出声音。应用会采集默认设备正在播放的系统音频。接收端音量控制与 Windows 默认输出切换目前不受支持。</p>
+        </details>
+        <details>
+          <summary>能同时连接多台音箱或立体声组合吗？</summary>
+          <p>当前一次连接一台 IPv4 HomePod。立体声组合、多房间同步和 AirPlay 1 目前不受支持。</p>
+        </details>
+      </div>
+    </section>
+
+    <section class="wrap download-wrap" id="download" aria-labelledby="download-title">
+      <div class="download-panel">
+        <div>
+          <h2 id="download-title">下载 HomePod SoundBridge</h2>
+          <p>Windows 10 2004 或更新版本（x64）</p>
+          <div class="release-links">
+            <a href="https://github.com/Token-Rap/HomePod-SoundBridge/releases/latest">发布说明 <span aria-hidden="true">↗</span></a>
+            <a href="https://github.com/Token-Rap/HomePod-SoundBridge/releases/latest/download/HomePod-SoundBridge-windows-x64.zip.sha256">SHA-256 校验文件 <span aria-hidden="true">↓</span></a>
+          </div>
+        </div>
+        <a class="button button-light" href="https://github.com/Token-Rap/HomePod-SoundBridge/releases/latest/download/HomePod-SoundBridge-windows-x64.zip">下载 Windows 版 <span aria-hidden="true">↓</span></a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="wrap site-footer">
+    <div>
+      <a class="brand" href="#top" aria-label="SoundBridge 返回顶部">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
+        <span>SoundBridge<span class="brand-point">.</span></span>
+      </a>
+      <p>独立开源项目，与 Apple 无隶属关系。HomePod 和 AirPlay 为 Apple Inc. 的商标。</p>
+    </div>
+    <a class="text-link" href="https://github.com/Token-Rap/HomePod-SoundBridge">GitHub 源码 <span aria-hidden="true">↗</span></a>
+  </footer>
+</body>
+</html>
