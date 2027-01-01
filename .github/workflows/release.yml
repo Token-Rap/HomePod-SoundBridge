@@ -7,6 +7,10 @@ on:
         description: Existing protected version tag on the selected default-branch commit
         required: true
         type: string
+      notes:
+        description: Release highlights to place above the generated changelog
+        required: false
+        type: string
 
 permissions: {}
 
@@ -79,6 +83,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
+          RELEASE_NOTES: ${{ inputs.notes }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RELEASE_TAG -cnotmatch '^v[0-9]+\.[0-9]+\.[0-9]+$') { throw 'Invalid release tag.' }
@@ -91,5 +96,7 @@ jobs:
           }
           $resolved = gh api "repos/$env:GITHUB_REPOSITORY/commits/$env:RELEASE_TAG" --jq .sha
           if ($LASTEXITCODE -ne 0 -or $resolved -cne $env:GITHUB_SHA) { throw 'The release tag moved or is unavailable.' }
-          gh release create $env:RELEASE_TAG $zip $checksum --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes
+          $notes = @()
+          if ($env:RELEASE_NOTES) { $notes = @('--notes', $env:RELEASE_NOTES) }
+          gh release create $env:RELEASE_TAG $zip $checksum --repo $env:GITHUB_REPOSITORY --verify-tag --generate-notes @notes
           if ($LASTEXITCODE -ne 0) { throw 'GitHub Release creation failed.' }

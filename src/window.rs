@@ -36,6 +36,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 use windows_sys::w;
 
+use crate::locale::{Language, UiLocale};
 use crate::state::{BUFFER_MS, BufferMode, Config, Log, StreamMode};
 
 const CLASS: windows_sys::core::PCWSTR = w!("HomePodCastRust.MainWindow");
@@ -60,6 +61,7 @@ const UPDATE_PRIMARY: usize = 114;
 const UPDATE_RELEASE: usize = 115;
 const MODE_BUFFERED: usize = 116;
 const MODE_REALTIME: usize = 117;
+const LANGUAGE: usize = 118;
 
 const TARGET_LABEL: usize = 201;
 const STATUS_LABEL: usize = 202;
@@ -67,15 +69,25 @@ const DETAIL_LABEL: usize = 203;
 const BUFFER_STATUS_LABEL: usize = 204;
 const DEVICES_META_LABEL: usize = 205;
 const DIAG_NOTE_LABEL: usize = 206;
-const SECTION_LABEL: usize = 207;
+const DEVICES_HEADING: usize = 207;
 const MUTED_LABEL: usize = 208;
 const UPDATE_TITLE_LABEL: usize = 209;
 const UPDATE_DETAIL_LABEL: usize = 210;
 const BUFFER_HINT_LABEL: usize = 211;
+const STREAM_HEADING: usize = 212;
+const DIAGNOSTICS_HEADING: usize = 213;
+const MANUAL_LABEL: usize = 214;
+const LANGUAGE_LABEL: usize = 215;
+
+const LANGUAGES: [Language; 3] = [
+    Language::System,
+    Language::English,
+    Language::SimplifiedChinese,
+];
 
 const WINDOW_W: i32 = 520;
-const WINDOW_H: i32 = 710;
-const WINDOW_H_BANNER: i32 = 788;
+const WINDOW_H: i32 = 742;
+const WINDOW_H_BANNER: i32 = 820;
 const DEVICE_ROW_H: i32 = 46;
 
 // Light Fluent-inspired studio palette built around SoundBridge ocean teal.
@@ -141,46 +153,6 @@ impl ButtonKind {
             4 => Self::DangerSoft,
             5 => Self::TealSoft,
             _ => Self::Subtle,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum UiLocale {
-    #[default]
-    Zh,
-    En,
-}
-
-impl UiLocale {
-    pub fn from_env() -> Self {
-        match std::env::var("SOUNDBRIDGE_LANG") {
-            Ok(value) => Self::parse(&value),
-            Err(_) => Self::Zh,
-        }
-    }
-
-    pub fn parse(value: &str) -> Self {
-        let normalized = value.trim().to_ascii_lowercase();
-        if normalized == "en"
-            || normalized.starts_with("en-")
-            || normalized.starts_with("en_")
-            || normalized == "english"
-        {
-            Self::En
-        } else {
-            Self::Zh
-        }
-    }
-
-    pub const fn is_english(self) -> bool {
-        matches!(self, Self::En)
-    }
-
-    pub const fn pick<'a>(self, zh: &'a str, en: &'a str) -> &'a str {
-        match self {
-            Self::Zh => zh,
-            Self::En => en,
         }
     }
 }
@@ -257,6 +229,7 @@ pub struct ViewState<'a> {
 
 pub enum Action {
     SaveBuffer,
+    SetLanguage(Language),
     SelectStreamMode(StreamMode),
     Disconnect,
     Show,
@@ -560,7 +533,7 @@ impl Drop for Brushes {
 struct WindowContext {
     activation: u32,
     dpi: u32,
-    locale: UiLocale,
+    locale: Cell<UiLocale>,
     log: Log,
     session_ending: Cell<bool>,
     on_session_end: RefCell<Option<Box<dyn Fn()>>>,
@@ -620,6 +593,7 @@ pub struct MainWindow {
     diag_note: HWND,
     mark_btn: HWND,
     report_btn: HWND,
+    language: HWND,
     update_title: HWND,
     update_detail: HWND,
     update_primary_btn: HWND,
@@ -740,7 +714,7 @@ impl MainWindow {
         let context = Box::new(WindowContext {
             activation,
             dpi,
-            locale,
+            locale: Cell::new(locale),
             log,
             session_ending: Cell::new(false),
             on_session_end: RefCell::new(None),
@@ -785,6 +759,7 @@ impl MainWindow {
             diag_note: null_mut(),
             mark_btn: null_mut(),
             report_btn: null_mut(),
+            language: null_mut(),
             update_title: null_mut(),
             update_detail: null_mut(),
             update_primary_btn: null_mut(),
@@ -865,12 +840,7 @@ impl MainWindow {
             fonts.hero,
             [42, 86, 336, 24],
         )?;
-        window.disconnect = make_button(
-            locale.pick("断开", "Disconnect"),
-            DISCONNECT,
-            ButtonKind::DangerSoft,
-            [392, 84, 92, 30],
-        )?;
+        window.disconnect = make_button("", DISCONNECT, ButtonKind::DangerSoft, [392, 84, 92, 30])?;
         window.status = create(
             w!("Static"),
             "",
@@ -893,16 +863,12 @@ impl MainWindow {
         // Card 2: Discovered Receivers (y = 196..394)
         create(
             w!("Static"),
-            locale.pick("发现的设备", "Discovered Devices"),
+            "",
             SS_NOPREFIX,
             0,
-            SECTION_LABEL,
+            DEVICES_HEADING,
             fonts.section,
-            if locale.is_english() {
-                [36, 210, 140, 20]
-            } else {
-                [36, 210, 86, 20]
-            },
+            [36, 210, 140, 20],
         )?;
         window.devices_meta = create(
             w!("Static"),
@@ -911,11 +877,7 @@ impl MainWindow {
             0,
             DEVICES_META_LABEL,
             fonts.small,
-            if locale.is_english() {
-                [180, 212, 136, 18]
-            } else {
-                [126, 212, 184, 18]
-            },
+            [180, 212, 136, 18],
         )?;
         window.refresh_btn = make_button(
             locale.pick("刷新", "Refresh"),
@@ -923,12 +885,8 @@ impl MainWindow {
             ButtonKind::Secondary,
             [322, 206, 74, 28],
         )?;
-        window.connect_btn = make_button(
-            locale.pick("连接", "Connect"),
-            CONNECT_DEVICE,
-            ButtonKind::Primary,
-            [404, 206, 80, 28],
-        )?;
+        window.connect_btn =
+            make_button("", CONNECT_DEVICE, ButtonKind::Primary, [404, 206, 80, 28])?;
         window.device_list = create(
             w!("ListBox"),
             "",
@@ -953,16 +911,12 @@ impl MainWindow {
         // Card 3: Streaming Mode, Network Buffer & Connection Options (y = 406..610)
         create(
             w!("Static"),
-            locale.pick("传输模式与网络缓冲", "Streaming Mode & Buffer"),
+            "",
             SS_NOPREFIX,
             0,
-            SECTION_LABEL,
+            STREAM_HEADING,
             fonts.section,
-            if locale.is_english() {
-                [36, 418, 224, 20]
-            } else {
-                [36, 418, 168, 20]
-            },
+            [36, 418, 224, 20],
         )?;
         let is_buffered = config.stream_mode == StreamMode::Buffered;
         window.buffer_hint = create(
@@ -976,14 +930,10 @@ impl MainWindow {
             0,
             BUFFER_HINT_LABEL,
             fonts.small,
-            if locale.is_english() {
-                [314, 420, 170, 18]
-            } else {
-                [334, 420, 150, 18]
-            },
+            [314, 420, 170, 18],
         )?;
         window.mode_buffered_btn = make_button(
-            locale.pick("稳连模式 (2s 缓冲)", "Stable Mode (2s Buffer)"),
+            "",
             MODE_BUFFERED,
             if is_buffered {
                 ButtonKind::Primary
@@ -993,7 +943,7 @@ impl MainWindow {
             [36, 442, 220, 30],
         )?;
         window.mode_realtime_btn = make_button(
-            locale.pick("低延迟模式 (实时)", "Low-Latency Mode (Realtime)"),
+            "",
             MODE_REALTIME,
             if is_buffered {
                 ButtonKind::Secondary
@@ -1003,28 +953,15 @@ impl MainWindow {
             [264, 442, 220, 30],
         )?;
         let auto = config.buffer_mode == BufferMode::Auto;
-        window.auto_buffer = make_checkbox(
-            locale.pick("自动调整", "Auto buffer"),
-            AUTO_BUFFER,
-            auto,
-            if locale.is_english() {
-                [36, 488, 98, 24]
-            } else {
-                [36, 488, 96, 24]
-            },
-        )?;
+        window.auto_buffer = make_checkbox("", AUTO_BUFFER, auto, [36, 488, 98, 24])?;
         create(
             w!("Static"),
-            locale.pick("手动值", "Manual"),
+            "",
             SS_NOPREFIX,
             0,
-            MUTED_LABEL,
+            MANUAL_LABEL,
             fonts.body,
-            if locale.is_english() {
-                [138, 491, 46, 20]
-            } else {
-                [140, 491, 46, 20]
-            },
+            [138, 491, 46, 20],
         )?;
         window.buffer = create(
             w!("Edit"),
@@ -1044,16 +981,7 @@ impl MainWindow {
             fonts.body,
             [270, 491, 28, 20],
         )?;
-        window.save_btn = make_button(
-            locale.pick("保存缓冲", "Save Buffer"),
-            SAVE,
-            ButtonKind::TealSoft,
-            if locale.is_english() {
-                [384, 484, 100, 30]
-            } else {
-                [388, 484, 96, 30]
-            },
-        )?;
+        window.save_btn = make_button("", SAVE, ButtonKind::TealSoft, [384, 484, 100, 30])?;
         unsafe {
             EnableWindow(window.auto_buffer, i32::from(!is_buffered));
             EnableWindow(window.buffer, i32::from(!is_buffered && !auto));
@@ -1077,40 +1005,19 @@ impl MainWindow {
             fonts.small,
             [36, 554, 448, 18],
         )?;
-        window.auto_connect = make_checkbox(
-            locale.pick("启动时自动连接", "Auto-connect on launch"),
-            AUTO_CONNECT,
-            config.auto_connect,
-            if locale.is_english() {
-                [36, 580, 188, 24]
-            } else {
-                [36, 580, 144, 24]
-            },
-        )?;
-        window.reconnect = make_checkbox(
-            locale.pick("断线自动重连", "Auto-reconnect on drop"),
-            RECONNECT,
-            config.reconnect,
-            if locale.is_english() {
-                [234, 580, 190, 24]
-            } else {
-                [196, 580, 136, 24]
-            },
-        )?;
+        window.auto_connect =
+            make_checkbox("", AUTO_CONNECT, config.auto_connect, [36, 580, 188, 24])?;
+        window.reconnect = make_checkbox("", RECONNECT, config.reconnect, [234, 580, 190, 24])?;
 
         // Card 4: Dropout Diagnostics (y = 622..692)
         create(
             w!("Static"),
-            locale.pick("断音诊断", "Dropout Diagnostics"),
+            "",
             SS_NOPREFIX,
             0,
-            SECTION_LABEL,
+            DIAGNOSTICS_HEADING,
             fonts.section,
-            if locale.is_english() {
-                [36, 634, 176, 20]
-            } else {
-                [36, 634, 76, 20]
-            },
+            [36, 634, 176, 20],
         )?;
         window.diag_note = create(
             w!("Static"),
@@ -1122,44 +1029,33 @@ impl MainWindow {
             0,
             DIAG_NOTE_LABEL,
             fonts.small,
-            if locale.is_english() {
-                [36, 658, 190, 18]
-            } else {
-                [36, 658, 196, 18]
-            },
+            [36, 658, 190, 18],
         )?;
-        window.mark_btn = make_button(
-            locale.pick("标记断音", "Mark Dropout"),
-            MARK_DROPOUT,
-            ButtonKind::TealSoft,
-            if locale.is_english() {
-                [232, 642, 94, 30]
-            } else {
-                [242, 642, 78, 30]
-            },
+        window.mark_btn = make_button("", MARK_DROPOUT, ButtonKind::TealSoft, [232, 642, 94, 30])?;
+        window.report_btn =
+            make_button("", OPEN_SUMMARY, ButtonKind::Secondary, [332, 642, 74, 30])?;
+        make_button("", OPEN_LOGS, ButtonKind::Secondary, [412, 642, 72, 30])?;
+
+        create(
+            w!("Static"),
+            "",
+            SS_NOPREFIX,
+            0,
+            LANGUAGE_LABEL,
+            fonts.body,
+            [36, 708, 72, 20],
         )?;
-        window.report_btn = make_button(
-            locale.pick("诊断摘要", "Summary"),
-            OPEN_SUMMARY,
-            ButtonKind::Secondary,
-            if locale.is_english() {
-                [332, 642, 74, 30]
-            } else {
-                [326, 642, 78, 30]
-            },
-        )?;
-        make_button(
-            locale.pick("日志目录", "Open Logs"),
-            OPEN_LOGS,
-            ButtonKind::Secondary,
-            if locale.is_english() {
-                [412, 642, 72, 30]
-            } else {
-                [410, 642, 74, 30]
-            },
+        window.language = create(
+            w!("ComboBox"),
+            "",
+            WS_TABSTOP | CBS_DROPDOWNLIST as u32,
+            0,
+            LANGUAGE,
+            fonts.body,
+            [112, 704, 164, 108],
         )?;
 
-        // Card 5: Update Notification Banner (y = 704..772, shown only when active)
+        // Card 5: Update Notification Banner (y = 736..804, shown only when active)
         window.update_title = create(
             w!("Static"),
             "",
@@ -1167,7 +1063,7 @@ impl MainWindow {
             0,
             UPDATE_TITLE_LABEL,
             fonts.section,
-            [42, 715, 224, 20],
+            [42, 747, 224, 20],
         )?;
         window.update_detail = create(
             w!("Static"),
@@ -1176,15 +1072,15 @@ impl MainWindow {
             0,
             UPDATE_DETAIL_LABEL,
             fonts.small,
-            [42, 737, 224, 24],
+            [42, 769, 224, 24],
         )?;
         window.update_primary_btn =
-            make_button("", UPDATE_PRIMARY, ButtonKind::Primary, [272, 723, 118, 30])?;
+            make_button("", UPDATE_PRIMARY, ButtonKind::Primary, [272, 755, 118, 30])?;
         window.update_release_btn = make_button(
             "",
             UPDATE_RELEASE,
             ButtonKind::Secondary,
-            [396, 723, 88, 30],
+            [396, 755, 88, 30],
         )?;
         unsafe {
             for control in [
@@ -1197,6 +1093,7 @@ impl MainWindow {
             }
         }
 
+        window.set_language(locale, config.language);
         Ok(window)
     }
 
@@ -1224,15 +1121,7 @@ impl MainWindow {
         let manual = config.buffer_mode == BufferMode::Manual;
         self.context.stream_mode.set(config.stream_mode);
         self.context.manual_enabled.set(manual);
-        let locale = self.context.locale;
-        set_text(
-            self.buffer_hint,
-            if is_buffered {
-                locale.pick("TCP 2s 缓冲模式", "TCP 2s buffered mode")
-            } else {
-                locale.pick("手动范围 15–400 ms", "Manual range 15–400 ms")
-            },
-        );
+        self.sync_buffer_hint();
         set_button_kind(
             self.mode_buffered_btn,
             if is_buffered {
@@ -1260,6 +1149,75 @@ impl MainWindow {
             let frame = self.context.rect(186, 484, 78, 30);
             InvalidateRect(self.hwnd, &frame, 0);
         }
+    }
+
+    fn sync_buffer_hint(&self) {
+        let locale = self.context.locale.get();
+        set_text(
+            self.buffer_hint,
+            if self.context.stream_mode.get() == StreamMode::Buffered {
+                locale.pick("TCP 2s 缓冲模式", "TCP 2s buffered mode")
+            } else {
+                locale.pick("手动范围 15–400 ms", "Manual range 15–400 ms")
+            },
+        );
+    }
+
+    pub fn sync_language_choice(&self, language: Language) {
+        if let Some(index) = LANGUAGES.iter().position(|&choice| choice == language) {
+            unsafe { SendMessageW(self.language, CB_SETCURSEL, index, 0) };
+        }
+    }
+
+    pub fn set_language(&self, locale: UiLocale, language: Language) {
+        self.context.locale.set(locale);
+        for (id, zh, en) in [
+            (DISCONNECT, "断开", "Disconnect"),
+            (DEVICES_HEADING, "发现的设备", "Discovered Devices"),
+            (CONNECT_DEVICE, "连接", "Connect"),
+            (
+                STREAM_HEADING,
+                "传输模式与网络缓冲",
+                "Streaming Mode & Buffer",
+            ),
+            (
+                MODE_BUFFERED,
+                "稳连模式 (2s 缓冲)",
+                "Stable Mode (2s Buffer)",
+            ),
+            (
+                MODE_REALTIME,
+                "低延迟模式 (实时)",
+                "Low-Latency Mode (Realtime)",
+            ),
+            (AUTO_BUFFER, "自动调整", "Auto buffer"),
+            (MANUAL_LABEL, "手动值", "Manual"),
+            (SAVE, "保存缓冲", "Save Buffer"),
+            (AUTO_CONNECT, "启动时自动连接", "Auto-connect on launch"),
+            (RECONNECT, "断线自动重连", "Auto-reconnect on drop"),
+            (DIAGNOSTICS_HEADING, "断音诊断", "Dropout Diagnostics"),
+            (MARK_DROPOUT, "标记断音", "Mark Dropout"),
+            (OPEN_SUMMARY, "诊断摘要", "Summary"),
+            (OPEN_LOGS, "日志目录", "Open Logs"),
+            (LANGUAGE_LABEL, "语言", "Language"),
+        ] {
+            let control = unsafe { GetDlgItem(self.hwnd, id as i32) };
+            set_text(control, locale.pick(zh, en));
+        }
+        unsafe {
+            SendMessageW(self.language, CB_RESETCONTENT, 0, 0);
+            for label in [locale.pick("跟随系统", "System"), "English", "简体中文"] {
+                let label = wide(label);
+                SendMessageW(self.language, CB_ADDSTRING, 0, label.as_ptr() as isize);
+            }
+        }
+        self.sync_language_choice(language);
+        self.sync_buffer_hint();
+        self.save_feedback("");
+        if self.context.devices.borrow().is_empty() {
+            self.sync_device_list(&[], self.context.scanning.get(), true);
+        }
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
     }
 
     pub fn sync_buffer(&self, config: &Config) {
@@ -1302,6 +1260,10 @@ impl MainWindow {
         match message.wParam {
             0 => Some(Action::Show),
             SAVE => Some(Action::SaveBuffer),
+            LANGUAGE => LANGUAGES
+                .get(message.lParam as usize)
+                .copied()
+                .map(Action::SetLanguage),
             MODE_BUFFERED => Some(Action::SelectStreamMode(StreamMode::Buffered)),
             MODE_REALTIME => Some(Action::SelectStreamMode(StreamMode::Realtime)),
             DISCONNECT => Some(Action::Disconnect),
@@ -1335,7 +1297,7 @@ impl MainWindow {
             }
         };
 
-        let locale = self.context.locale;
+        let locale = self.context.locale.get();
         set_text(
             self.target,
             &if locale.is_english() {
@@ -1403,7 +1365,7 @@ impl MainWindow {
         );
         unsafe { EnableWindow(self.refresh_btn, (!view.scanning).into()) };
 
-        self.sync_device_list(view.devices, view.scanning);
+        self.sync_device_list(view.devices, view.scanning, false);
 
         unsafe {
             SendMessageW(
@@ -1536,16 +1498,16 @@ impl MainWindow {
         }
     }
 
-    fn sync_device_list(&self, devices: &[DeviceRow], scanning: bool) {
+    fn sync_device_list(&self, devices: &[DeviceRow], scanning: bool, force: bool) {
         let scan_changed = self.context.scanning.replace(scanning) != scanning;
         let list_changed = *self.context.devices.borrow() != devices;
-        if list_changed || scan_changed {
+        if list_changed || scan_changed || force {
             let previous_selected = self.selected_device_id();
             *self.context.devices.borrow_mut() = devices.to_vec();
             unsafe {
                 SendMessageW(self.device_list, LB_RESETCONTENT, 0, 0);
                 if devices.is_empty() {
-                    let locale = self.context.locale;
+                    let locale = self.context.locale.get();
                     let placeholder = wide(if scanning {
                         locale.pick(
                             "正在搜索局域网中的 HomePod…",
@@ -1958,7 +1920,7 @@ unsafe extern "system" fn window_proc(
                 let color = match id {
                     TARGET_LABEL => TEXT_PRIMARY,
                     STATUS_LABEL => context.tone.get().colors().1,
-                    SECTION_LABEL => TEXT_SECONDARY,
+                    DEVICES_HEADING | STREAM_HEADING | DIAGNOSTICS_HEADING => TEXT_SECONDARY,
                     SAVE_FEEDBACK => {
                         if context.save_feedback_error.get() {
                             ROSE_TEXT
@@ -2031,6 +1993,13 @@ unsafe extern "system" fn window_proc(
                     if ending { "ending" } else { "cancelled" },
                     lparam as u32
                 ));
+            }
+            0
+        }
+        WM_COMMAND if (wparam >> 16) == CBN_SELCHANGE as usize && wparam & 0xffff == LANGUAGE => {
+            let selection = unsafe { SendMessageW(lparam as HWND, CB_GETCURSEL, 0, 0) };
+            if selection >= 0 {
+                unsafe { PostMessageW(hwnd, ACTION, LANGUAGE, selection) };
             }
             0
         }
@@ -2191,7 +2160,7 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
             right: header_right,
             bottom: ctx.scale(39 + 18),
         };
-        let sub = wide(&header_subtitle(ctx.locale));
+        let sub = wide(&header_subtitle(ctx.locale.get()));
         DrawTextW(
             mem_dc,
             sub.as_ptr(),
@@ -2212,7 +2181,7 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
         unsafe { fill_round_rect(mem_dc, card, card_radius, BG_CARD, Some(BORDER_CARD)) };
     }
     if ctx.update_banner_visible.get() {
-        let banner = ctx.rect(20, 704, 480, 68);
+        let banner = ctx.rect(20, 736, 480, 68);
         let (bg, border, stripe_color) = if ctx.update_banner_error.get() {
             (ROSE_BG, ROSE_BORDER, ROSE_ACCENT)
         } else {
@@ -2220,7 +2189,7 @@ unsafe fn paint_main(hwnd: HWND, hdc: HDC, ctx: &WindowContext) {
         };
         unsafe {
             fill_round_rect(mem_dc, banner, card_radius, bg, Some(border));
-            let stripe = ctx.rect(28, 716, 4, 44);
+            let stripe = ctx.rect(28, 748, 4, 44);
             fill_round_rect(mem_dc, stripe, ctx.scale(2), stripe_color, None);
         }
     }
@@ -2392,12 +2361,12 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
     let devices = ctx.devices.borrow();
     if devices.is_empty() {
         let msg = wide(if ctx.scanning.get() {
-            ctx.locale.pick(
+            ctx.locale.get().pick(
                 "正在搜索局域网中的 HomePod…",
                 "Scanning local network for HomePods…",
             )
         } else {
-            ctx.locale.pick(
+            ctx.locale.get().pick(
                 "尚未发现可用的 HomePod · 请点击右上角“刷新”",
                 "No HomePods found · Click Refresh above",
             )
@@ -2496,7 +2465,11 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
 
     // Right status pill inside the row.
     let right_margin = inner.right - ctx.scale(10);
-    let badge_w = ctx.scale(if ctx.locale.is_english() { 80 } else { 72 });
+    let badge_w = ctx.scale(if ctx.locale.get().is_english() {
+        80
+    } else {
+        72
+    });
     let text_right = right_margin - badge_w - ctx.scale(8);
 
     if row.is_connected {
@@ -2520,7 +2493,7 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
                 hdc,
                 ctx.fonts.badge,
                 EMERALD_TEXT,
-                ctx.locale.pick("正在播放", "Playing"),
+                ctx.locale.get().pick("正在播放", "Playing"),
                 pill_rc,
                 DT_CENTER,
             );
@@ -2546,7 +2519,7 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
                 hdc,
                 ctx.fonts.badge,
                 TEAL_PRIMARY,
-                ctx.locale.pick("上次选择", "Last Used"),
+                ctx.locale.get().pick("上次选择", "Last Used"),
                 pill_rc,
                 DT_CENTER,
             );
@@ -2563,7 +2536,7 @@ unsafe fn draw_device_item(item: &DRAWITEMSTRUCT, ctx: &WindowContext) {
                 hdc,
                 ctx.fonts.small,
                 TEAL_PRIMARY,
-                ctx.locale.pick("双击连接", "Double-click"),
+                ctx.locale.get().pick("双击连接", "Double-click"),
                 hint_rc,
                 DT_RIGHT,
             );

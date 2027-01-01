@@ -11,7 +11,7 @@ $target = 'x86_64-pc-windows-msvc'
 $toolchain = '1.98.1'
 $archiveName = 'HomePod-SoundBridge-windows-x64.zip'
 $encoding = [Text.UTF8Encoding]::new($false)
-$entries = @('HomePodSoundBridge.exe', 'README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'DEPENDENCY-LICENSES.txt')
+$entries = @('HomePodSoundBridge.exe', 'README.md', 'README.zh-CN.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md', 'DEPENDENCY-LICENSES.txt')
 
 function Invoke-Cargo([string[]]$Arguments) {
     & cargo @Arguments
@@ -115,7 +115,7 @@ try {
     $staging = Join-Path $destination ('.stage-' + [guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $staging | Out-Null
     Copy-Item -LiteralPath $exe -Destination (Join-Path $staging 'HomePodSoundBridge.exe')
-    foreach ($name in @('README.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md')) {
+    foreach ($name in @('README.md', 'README.zh-CN.md', 'LICENSE', 'THIRD-PARTY-NOTICES.md')) {
         # Normalize line endings so checkout settings do not change the ZIP contents.
         $body = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $name)).Replace("`r`n", "`n")
         [IO.File]::WriteAllText((Join-Path $staging $name), $body, $encoding)

@@ -438,6 +438,7 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
             })?;
             let saved: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
             ensure!(saved.buffer_mode == BufferMode::Auto && saved.buffer_ms == 73);
+            ensure!(saved.language == crate::locale::Language::System);
             let before_invalid = fs::read(&config_path)?;
             click(window, w!("自动调整"))?;
             for invalid in ["", "14", "401"] {
@@ -518,6 +519,31 @@ fn native_window_and_tray_follow_mock_receiver_and_persist_buffer() -> Result<()
             })?;
             thread::sleep(Duration::from_millis(1_200));
             ensure!(has_text(window, "当前会话 · 手动缓冲 195 ms"));
+            let language = unsafe { FindWindowExW(window, null_mut(), w!("ComboBox"), null()) };
+            ensure!(!language.is_null(), "find language selector");
+            let select_language = |index| -> Result<()> {
+                let id = unsafe { GetDlgCtrlID(language) } as usize;
+                let command = id | ((CBN_SELCHANGE as usize) << 16);
+                unsafe {
+                    ensure!(SendMessageW(language, CB_SETCURSEL, index, 0) == index as isize);
+                    ensure!(PostMessageW(window, WM_COMMAND, command, language as isize) != 0);
+                }
+                Ok(())
+            };
+            select_language(1)?;
+            wait_for("English takes effect during playback", || {
+                has_text(window, "Connected · Streaming audio") && has_text(window, "Language")
+            })?;
+            let saved: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
+            ensure!(saved.language == crate::locale::Language::English);
+            ensure!(saved.target.as_deref() == Some("test") && saved.buffer_ms == 195);
+            ensure!(ctl(&["status"])?["connection"]["effective_buffer_ms"] == 195);
+            select_language(2)?;
+            wait_for("Simplified Chinese takes effect during playback", || {
+                has_text(window, "已连接") && has_text(window, "语言")
+            })?;
+            let saved: Config = serde_json::from_slice(&fs::read(&config_path)?)?;
+            ensure!(saved.language == crate::locale::Language::SimplifiedChinese);
             let disconnect =
                 unsafe { FindWindowExW(window, null_mut(), w!("Button"), w!("断开")) };
             ensure!(!disconnect.is_null());

@@ -34,13 +34,14 @@ use windows_sys::w;
 use crate::control::{Request, Server};
 use crate::diagnostics::{self, Phase, Trace};
 use crate::discovery::{self, Device};
+use crate::locale::UiLocale;
 use crate::state::{self, BufferMode, Config, Log, State, StreamMode};
 use crate::stream::{self, Authorization, Busy, Source, StreamEvent};
 use crate::update::{
     self, CheckOutcome, ReleaseInfo, SemVer, UpdatePhase, UpdateTracker, VerifiedDownload,
 };
 use crate::window::{
-    Action, DeviceRow, MainWindow, StatusTone, UiLocale, UpdateBanner, ViewState, brand_icon_rgba,
+    Action, DeviceRow, MainWindow, StatusTone, UpdateBanner, ViewState, brand_icon_rgba,
 };
 
 #[cfg(test)]
@@ -777,19 +778,39 @@ impl RoomMenu {
     }
 }
 
+fn default_diagnostics_note(enabled: bool, locale: UiLocale) -> String {
+    if enabled {
+        locale
+            .pick(
+                "本地滚动记录 · 不采集音频",
+                "Local rolling log · No audio saved",
+            )
+            .to_string()
+    } else {
+        locale
+            .pick("断音诊断暂不可用", "Dropout diagnostics unavailable")
+            .to_string()
+    }
+}
+
 pub fn run(state: &State, config: Config, show_window: bool) -> Result<()> {
+    let locale = config.language.current();
     run_with_scan(
         state,
         config,
         show_window,
         Arc::new(|| discovery::scan(crate::SCAN_TIME)),
         UpdateHooks::live(),
-        UiLocale::from_env(),
+        locale,
         #[cfg(test)]
         None,
         #[cfg(test)]
         None,
     )
+    .context(locale.pick(
+        "HomePod SoundBridge 无法运行。",
+        "HomePod SoundBridge could not run.",
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -799,7 +820,7 @@ fn run_with_scan(
     show_window: bool,
     scan: Scan,
     update_hooks: UpdateHooks,
-    locale: UiLocale,
+    mut locale: UiLocale,
     #[cfg(test)] menu_commands: Option<mpsc::Sender<tests::MenuCommands>>,
     #[cfg(test)] ptp_ports: Option<crate::ptp::PtpPorts>,
 ) -> Result<()> {
@@ -948,19 +969,7 @@ fn run_with_scan(
     let mut pending = None;
     let mut connection = Connection::Disconnected;
     let mut target_name = None;
-    let mut discovery_status = locale.pick("正在搜索 HomePod…", "Scanning for HomePods…");
-    let mut diag_note = if state.trace.enabled() {
-        locale
-            .pick(
-                "本地滚动记录 · 不采集音频",
-                "Local rolling log · No audio saved",
-            )
-            .to_string()
-    } else {
-        locale
-            .pick("断音诊断暂不可用", "Dropout diagnostics unavailable")
-            .to_string()
-    };
+    let mut diag_note = default_diagnostics_note(state.trace.enabled(), locale);
     let mut dirty = true;
     let mut mark_result = None;
     let mut report_result = None;
@@ -1005,14 +1014,77 @@ fn run_with_scan(
                 if let Some(action) = window.action(&message) {
                     match action {
                         Action::Show => window.show(),
+                        Action::SetLanguage(language) => {
+                            if config.language != language {
+                                let mut updated = config.clone();
+                                updated.language = language;
+                                if let Err(error) = state.save_config(&updated) {
+                                    state.log.write(format!("save language failed: {error:#}"));
+                                    window.sync_language_choice(config.language);
+                                    diag_note = locale.pick(
+                                        "无法保存语言设置。请查看诊断日志后重试。",
+                                        "Could not save the language setting. Check the diagnostic log and try again.",
+                                    ).into();
+                                    dirty = true;
+                                    continue;
+                                }
+                                config = updated;
+                            }
+                            locale = language.current();
+                            window.set_language(locale, language);
+                            open.set_text(locale.pick("打开主窗口", "Open Main Window"));
+                            refresh_item.set_text(locale.pick("刷新设备", "Refresh Devices"));
+                            disconnect.set_text(locale.pick("断开", "Disconnect"));
+                            mode_submenu.set_text(locale.pick("传输模式", "Streaming Mode"));
+                            mode_buffered.set_text(
+                                locale.pick("稳连模式 (2s 缓冲)", "Stable Mode (2s Buffer)"),
+                            );
+                            mode_realtime.set_text(
+                                locale.pick("低延迟模式 (实时)", "Low-Latency Mode (Realtime)"),
+                            );
+                            auto.set_text(
+                                locale.pick("启动此程序时自动连接", "Auto-connect on launch"),
+                            );
+                            retry.set_text(locale.pick("断线重连", "Auto-reconnect on drop"));
+                            auto_update
+                                .set_text(locale.pick("自动检查更新", "Auto-check for updates"));
+                            logs.set_text(locale.pick("打开日志目录", "Open Logs Folder"));
+                            quit.set_text(locale.pick("退出", "Quit"));
+                            rooms
+                                .submenu
+                                .set_text(locale.pick("连接到 HomePod", "Connect to HomePod"));
+                            rooms
+                                .empty
+                                .set_text(locale.pick("尚未发现 HomePod", "No HomePods Found"));
+                            let marking =
+                                locale.pick("正在保存断音标记…", "Saving dropout marker…");
+                            let reporting =
+                                locale.pick("正在生成断音诊断摘要…", "Generating dropout summary…");
+                            mark.set_text(if mark_result.is_some() {
+                                marking
+                            } else {
+                                locale.pick("标记刚才的断音", "Mark Recent Dropout")
+                            });
+                            report.set_text(if report_result.is_some() {
+                                reporting
+                            } else {
+                                locale.pick("查看断音诊断摘要", "View Dropout Summary")
+                            });
+                            diag_note = if report_result.is_some() {
+                                reporting.into()
+                            } else if mark_result.is_some() {
+                                marking.into()
+                            } else {
+                                default_diagnostics_note(state.trace.enabled(), locale)
+                            };
+                            dirty = true;
+                        }
                         Action::Disconnect => disconnect_requested = true,
                         Action::RefreshDevices => {
                             if !scanning {
                                 refresh(scan.clone(), updates.clone())?;
                                 scanning = true;
                                 refresh_item.set_enabled(false);
-                                discovery_status =
-                                    locale.pick("正在搜索 HomePod…", "Scanning for HomePods…");
                                 dirty = true;
                             }
                         }
@@ -1321,26 +1393,11 @@ fn run_with_scan(
                             target_name = Some(device.name.clone());
                         }
                         rooms.replace(devices, config.target.as_deref())?;
-                        discovery_status = if rooms.items.is_empty() {
-                            locale.pick(
-                                "尚未发现 HomePod。可点击刷新或从托盘菜单重新扫描。",
-                                "No HomePods found. Click Refresh or rescan from the tray menu.",
-                            )
-                        } else {
-                            locale.pick(
-                                "可在下方列表或托盘菜单选择 HomePod。",
-                                "Select a HomePod below or from the system tray menu.",
-                            )
-                        };
                         device
                     }
                     Err(error) => {
                         discovery_result = "failed";
                         state.log.write(format!("mDNS discovery failed: {error:#}"));
-                        discovery_status = locale.pick(
-                            "搜索失败 · 请查看日志。",
-                            "Discovery failed · Check diagnostics log.",
-                        );
                         None
                     }
                 };
@@ -1421,7 +1478,6 @@ fn run_with_scan(
                     refresh(scan.clone(), updates.clone())?;
                     scanning = true;
                     refresh_item.set_enabled(false);
-                    discovery_status = locale.pick("正在搜索 HomePod…", "Scanning for HomePods…");
                     dirty = true;
                 } else if event.id == *disconnect.id() {
                     disconnect_requested = true;
@@ -1871,8 +1927,6 @@ fn run_with_scan(
                                 refresh(scan.clone(), updates.clone())?;
                                 scanning = true;
                                 refresh_item.set_enabled(false);
-                                discovery_status =
-                                    locale.pick("正在搜索 HomePod…", "Scanning for HomePods…");
                                 dirty = true;
                             }
                             json!({ "scanning": scanning })
@@ -2108,7 +2162,24 @@ fn run_with_scan(
                     .unwrap_or(locale.pick("未选择", "None selected"));
                 let label = connection.label(locale);
                 let detail = if matches!(connection, Connection::Disconnected) {
-                    discovery_status
+                    if scanning {
+                        locale.pick("正在搜索 HomePod…", "Scanning for HomePods…")
+                    } else if discovery_result == "failed" {
+                        locale.pick(
+                            "搜索失败 · 请查看日志。",
+                            "Discovery failed · Check diagnostics log.",
+                        )
+                    } else if rooms.items.is_empty() {
+                        locale.pick(
+                            "尚未发现 HomePod。可点击刷新或从托盘菜单重新扫描。",
+                            "No HomePods found. Click Refresh or rescan from the tray menu.",
+                        )
+                    } else {
+                        locale.pick(
+                            "可在下方列表或托盘菜单选择 HomePod。",
+                            "Select a HomePod below or from the system tray menu.",
+                        )
+                    }
                 } else {
                     connection.detail()
                 };

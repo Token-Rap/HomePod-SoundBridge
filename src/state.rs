@@ -284,6 +284,7 @@ fn append_log_line(path: &Path, line: &str, durable: bool, rotate: bool) -> Resu
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub language: crate::locale::Language,
     pub target: Option<String>,
     pub auto_connect: bool,
     pub reconnect: bool,
@@ -314,6 +315,7 @@ pub enum BufferMode {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            language: crate::locale::Language::default(),
             target: None,
             auto_connect: false,
             reconnect: true,

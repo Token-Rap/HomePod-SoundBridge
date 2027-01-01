@@ -7,6 +7,7 @@ mod channel;
 mod control;
 mod diagnostics;
 mod discovery;
+mod locale;
 mod pairing;
 mod ptp;
 mod realtime;

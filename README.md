@@ -1,5 +1,7 @@
 # HomePod SoundBridge
 
+English · [简体中文](README.zh-CN.md) · [Project website](https://token-rap.github.io/HomePod-SoundBridge/)
+
 **Stream Windows system audio directly to a HomePod over AirPlay 2 — built in Rust as a lightweight native Windows desktop & tray app.**
 
 <p align="center">
@@ -55,7 +57,7 @@ HomePod SoundBridge captures audio from the default Windows playback device via 
 ### Startup, Streaming Mode & Buffer Behavior
 
 - Pass the `tray` argument (`.\HomePodSoundBridge.exe tray`) to launch directly in the notification area with the window hidden.
-- Set `SOUNDBRIDGE_LANG=en` before launch to run the desktop window and tray menu in English (matching the screenshots above).
+- Use the **Language** menu at the bottom of the window to switch the window and tray immediately between **System**, **English**, and **简体中文**. The choice is saved in `config.json` and restored at launch. Existing profiles start with **System**, which uses Simplified Chinese when it is your primary Windows display language and English otherwise. The legacy `SOUNDBRIDGE_LANG=en` launch override still applies when **System** is selected. CLI output keeps its existing format and language.
 - Toggle **Auto-connect on launch** and **Auto-reconnect on drop** (enabled by default with 2–30 s backoff) from either the main window or the tray menu. HomePod SoundBridge checks whether the receiver already reports an active session before opening audio.
 - Choose between **Stable Mode (2s Buffer)** and **Low-Latency Mode (Realtime)** from the main window, the tray menu (**Streaming Mode**), or `ctl mode buffered` / `ctl mode realtime`:
   - **Stable Mode (2s Buffer):** Uses AirPlay 2 Buffered Audio (Type 103 over TCP with lossless 44.1 kHz / 16-bit ALAC and IEEE 802.1AS gPTP timing on UDP 319/320) to maintain ~2 seconds of receiver buffer headroom for smooth music playback over spiky Wi-Fi. Manual and automatic UDP buffer settings do not apply in this mode.
